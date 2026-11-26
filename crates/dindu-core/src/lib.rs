@@ -18,6 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) const PIPELINE_DEPTH: usize = 4;
 
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+pub use tokio_util::sync::CancellationToken;
+
+/// Returned (inside `anyhow::Error`) when the caller cancelled an operation.
+/// Distinguish it with `err.is::<Cancelled>()`.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("transfer cancelled")]
+pub struct Cancelled;
 
 /// Lock-free transfer progress counters, safe to poll from a UI thread.
 #[derive(Debug, Default)]
@@ -32,6 +39,11 @@ impl Progress {
     pub fn set_totals(&self, bytes: u64, files: u64) {
         self.total_bytes.store(bytes, Ordering::Relaxed);
         self.total_files.store(files, Ordering::Relaxed);
+    }
+    /// Zeroes the done-counters (totals stay), e.g. when a new attempt starts.
+    pub fn restart(&self) {
+        self.bytes.store(0, Ordering::Relaxed);
+        self.files.store(0, Ordering::Relaxed);
     }
     pub fn add_bytes(&self, n: u64) {
         self.bytes.fetch_add(n, Ordering::Relaxed);

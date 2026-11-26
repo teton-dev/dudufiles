@@ -44,6 +44,13 @@ const RESERVED: &[&str] = &[
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Validates a single path component received from a peer.
 pub fn check_component(c: &str) -> Result<(), PathError> {
     if c.is_empty() {
@@ -55,6 +62,11 @@ pub fn check_component(c: &str) -> Result<(), PathError> {
     if c.chars()
         .any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}' || FORBIDDEN.contains(&ch))
     {
+        return Err(PathError::ForbiddenChar);
+    }
+    // Bidirectional controls can make "photo<RLO>gpj.exe" display as
+    // "photoexe.jpg" in an approval dialog.
+    if c.chars().any(is_bidi_control) {
         return Err(PathError::ForbiddenChar);
     }
     if c.ends_with('.') || c.ends_with(' ') {
@@ -163,6 +175,22 @@ mod tests {
         );
         for bad in [
             "a*b", "a?b", "a<b", "a>b", "a|b", "a\"b", "a\u{0}b", "a\nb", "a\u{1f}b",
+        ] {
+            assert_eq!(
+                check_component(bad),
+                Err(PathError::ForbiddenChar),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bidi_spoofing() {
+        for bad in [
+            "photo\u{202E}gpj.exe",
+            "a\u{2066}b",
+            "x\u{200F}.txt",
+            "\u{061C}doc",
         ] {
             assert_eq!(
                 check_component(bad),

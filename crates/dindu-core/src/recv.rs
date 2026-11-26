@@ -18,10 +18,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{sync::mpsc, task::JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
-    PIPELINE_DEPTH, Progress,
+    Cancelled, PIPELINE_DEPTH, Progress,
     fsutil::{self, ConflictPolicy, SafeDirs, write_all_at},
     manifest::{EntryKind, Manifest, system_time},
     net::{PathKind, path_kind},
@@ -256,22 +257,43 @@ impl Plan {
     }
 }
 
+/// Runs `fut` unless `cancel` fires first. Only for stages before any file is
+/// created, where abandoning the future is a complete cleanup.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Cancelled.into()),
+        r = fut => r,
+    }
+}
+
 /// Connects using `ticket`, asks `approve` whether to accept, then receives.
+///
+/// Cancelling `cancel` stops the operation at any stage. Once data is being
+/// written, cancellation takes the same path as a failure (writers stopped and
+/// drained, partial files removed) and returns [`Cancelled`].
 pub async fn receive<F>(
     endpoint: &Endpoint,
     ticket: &Ticket,
     opts: ReceiveOptions,
     progress: Arc<Progress>,
+    cancel: CancellationToken,
     approve: F,
 ) -> Result<ReceiveReport>
 where
     F: AsyncFnOnce(OfferSummary) -> bool,
 {
     let start = Instant::now();
-    let conn = endpoint
-        .connect(ticket.addr.clone(), proto::ALPN)
-        .await
-        .context("could not connect to sender")?;
+    let conn = unless_cancelled(&cancel, async {
+        endpoint
+            .connect(ticket.addr.clone(), proto::ALPN)
+            .await
+            .context("could not connect to sender")
+    })
+    .await?;
     let sender = conn.remote_id();
     let (path, _) = path_kind(&conn);
     let (mut cs, mut cr) = conn.open_bi().await?;
@@ -283,7 +305,11 @@ where
         },
     )
     .await?;
-    let manifest = match proto::expect_msg::<_, ServerMsg>(&mut cr, MAX_MANIFEST_MSG).await? {
+    let offer = unless_cancelled(&cancel, async {
+        Ok(proto::expect_msg::<_, ServerMsg>(&mut cr, MAX_MANIFEST_MSG).await?)
+    })
+    .await?;
+    let manifest = match offer {
         ServerMsg::Offer(m) => m,
         ServerMsg::Reject(r) => bail!("sender rejected the connection: {r:?}"),
     };
@@ -310,7 +336,14 @@ where
         elapsed: Duration::ZERO,
     };
 
-    if !approve(summary).await {
+    let accepted = match unless_cancelled(&cancel, async { Ok(approve(summary).await) }).await {
+        Ok(a) => a,
+        Err(e) => {
+            conn.close(codes::CANCELLED.into(), b"cancelled");
+            return Err(e);
+        }
+    };
+    if !accepted {
         proto::write_msg(&mut cs, &ClientMsg::Decline).await?;
         let _ = cs.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
@@ -319,7 +352,12 @@ where
     }
     report.accepted = true;
 
-    let plan = match Plan::build(manifest.clone(), &opts) {
+    // Directory creation and existence checks are blocking filesystem work.
+    let build = {
+        let (m, o) = (manifest.clone(), opts.clone());
+        tokio::task::spawn_blocking(move || Plan::build(m, &o)).await?
+    };
+    let plan = match build {
         Ok(p) => Arc::new(p),
         Err(e) => {
             let _ = proto::write_msg(&mut cs, &ClientMsg::Decline).await;
@@ -331,12 +369,11 @@ where
     progress.set_totals(wanted, plan.slots.iter().flatten().count() as u64);
     proto::write_msg(&mut cs, &ClientMsg::Accept).await?;
 
-    match run_transfer(&conn, &plan, &opts, &progress).await {
-        Ok(()) => {}
-        Err(e) => {
-            plan.cleanup();
-            return Err(e);
-        }
+    if let Err(e) = run_transfer(&conn, &plan, &opts, &progress, &cancel).await {
+        // run_transfer returns only after every writer has stopped.
+        let p = plan.clone();
+        let _ = tokio::task::spawn_blocking(move || p.cleanup()).await;
+        return Err(e);
     }
 
     proto::write_msg(&mut cs, &ClientMsg::Done).await?;
@@ -360,11 +397,19 @@ async fn run_transfer(
     plan: &Arc<Plan>,
     opts: &ReceiveOptions,
     progress: &Arc<Progress>,
+    cancel: &CancellationToken,
 ) -> Result<()> {
-    // Zero-length files need no data.
-    for s in plan.slots.iter().flatten().filter(|s| s.chunks == 0) {
-        plan.finalize(s)?;
-        progress.file_done();
+    // Zero-length files need no data; finalizing them is blocking (fsync).
+    {
+        let (p, pr) = (plan.clone(), progress.clone());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for s in p.slots.iter().flatten().filter(|s| s.chunks == 0) {
+                p.finalize(s)?;
+                pr.file_done();
+            }
+            Ok(())
+        })
+        .await??;
     }
     let queue = Arc::new(Mutex::new(
         plan.work(opts.batch_chunks.clamp(1, proto::MAX_REQUEST_CHUNKS)),
@@ -380,17 +425,29 @@ async fn run_transfer(
             progress.clone(),
         ));
     }
-    let mut first_err = None;
-    while let Some(res) = tasks.join_next().await {
-        if let Err(e) = res.map_err(anyhow::Error::from).and_then(|r| r)
-            && first_err.is_none()
-        {
-            // Stop writers, then close the connection so the remaining workers
-            // fail fast. Keep draining: workers only return after their blocking
-            // writer has exited, which makes cleanup race-free.
-            plan.cancelled.store(true, Ordering::Release);
-            conn.close(codes::INTERNAL.into(), b"receiver error");
-            first_err = Some(e);
+    // On the first failure or a cancellation: stop writers, then close the
+    // connection so the remaining workers fail fast. Keep draining: workers only
+    // return after their blocking writer has exited, which makes cleanup race-free.
+    let mut first_err: Option<anyhow::Error> = None;
+    let stop = |e: anyhow::Error, code: u32, first_err: &mut Option<anyhow::Error>| {
+        plan.cancelled.store(true, Ordering::Release);
+        conn.close(code.into(), b"receiver stopped");
+        *first_err = Some(e);
+    };
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if first_err.is_none() => {
+                stop(Cancelled.into(), codes::CANCELLED, &mut first_err);
+            }
+            res = tasks.join_next() => {
+                let Some(res) = res else { break };
+                if let Err(e) = res.map_err(anyhow::Error::from).and_then(|r| r)
+                    && first_err.is_none()
+                {
+                    stop(e, codes::INTERNAL, &mut first_err);
+                }
+            }
         }
     }
     if let Some(e) = first_err {

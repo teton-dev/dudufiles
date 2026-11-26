@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use dindu_core::{
-    Progress, SecretKey,
+    CancellationToken, Progress, SecretKey,
     fsutil::ConflictPolicy,
     identity, manifest,
     net::{self, NetConfig},
@@ -293,7 +293,18 @@ async fn receive_cmd(
         .await
         .unwrap_or(false)
     };
-    let res = recv::receive(&endpoint, &ticket, opts, progress, approve).await;
+    // Ctrl-C cancels through the core so partial files are cleaned up.
+    let cancel = CancellationToken::new();
+    let ctrl_c = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        })
+    };
+    let res = recv::receive(&endpoint, &ticket, opts, progress, cancel, approve).await;
+    ctrl_c.abort();
     ticker.abort();
     endpoint.close().await;
     let report = res?;
@@ -432,6 +443,7 @@ async fn bench_cmd(
         &ticket,
         opts,
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async |_| true,
     );
     let (s, r) = tokio::join!(s, r);

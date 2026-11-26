@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- P/Invoke layer over crates/dindu-ffi. Builds the Rust DLL and ships it
+       alongside every project that references this one. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>x64</Platforms>
+    <RootNamespace>Dindufiles.Interop</RootNamespace>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</RepoRoot>
+    <CargoProfileDir Condition="'$(Configuration)' == 'Release'">release</CargoProfileDir>
+    <CargoProfileDir Condition="'$(Configuration)' != 'Release'">debug</CargoProfileDir>
+    <CargoReleaseFlag Condition="'$(Configuration)' == 'Release'">--release</CargoReleaseFlag>
+    <DinduNativeDll>$(RepoRoot)target\$(CargoProfileDir)\dindu_ffi.dll</DinduNativeDll>
+  </PropertyGroup>
+
+  <!-- Set SkipCargoBuild=true when the DLL is built separately (e.g. CI). -->
+  <Target Name="BuildDinduFfi" BeforeTargets="BeforeBuild" Condition="'$(SkipCargoBuild)' != 'true'">
+    <Exec Command="cargo build -p dindu-ffi $(CargoReleaseFlag)" WorkingDirectory="$(RepoRoot)" />
+  </Target>
+
+  <ItemGroup>
+    <None Include="$(DinduNativeDll)" Link="dindu_ffi.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

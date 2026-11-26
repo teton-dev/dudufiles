@@ -80,6 +80,8 @@ Peers are remembered by Endpoint ID, so later connections are authenticated by T
 | Relay **(planned)** | Endpoint IDs, IPs, timing, volume |
 | Local disk | identity.key (DPAPI), `.dindu-part` files, received files with Mark of the Web |
 
+The desktop app receives events from the core over an in-process C ABI. `ticket` events contain the invitation secret and are never logged by the core or the app.
+
 There is no telemetry, analytics or advertising. Logs never contain keys, secrets, tickets or file contents. File names are logged only at `debug` level.
 
 **Dindufiles is not an anonymity tool.**
@@ -89,6 +91,7 @@ There is no telemetry, analytics or advertising. Logs never contain keys, secret
 |---|---|
 | Path traversal | Paths travel as component lists. Each component is rejected if empty, `.`, `..`, contains `\ / : * ? " < > \|` or a control character, has a trailing dot or space, is a reserved DOS name (`CON`, `NUL`, `COM1`… with any extension, including superscript digits), or is longer than 255 UTF-16 units. Depth ≤ 64. |
 | Drive letters and ADS | `:` is rejected in every component |
+| Filename display spoofing | Bidirectional control characters (U+061C, U+200E/F, U+202A–202E, U+2066–2069) are rejected, so `photo<RLO>gpj.exe` cannot pose as `photoexe.jpg` in the approval dialog |
 | Case-insensitive collisions | Duplicate paths (case-folded) are rejected, as are file/dir prefix conflicts |
 | Symlink and junction redirection | Before writing, each created or existing directory under the destination is checked with `symlink_metadata`, and a reparse point aborts the transfer. Files are created with `create_new` |
 | Remote overwrite | Files are never opened with truncate. A file is `fsync`ed and only then renamed into place, so a finalized name never refers to unverified or unflushed data. A chunk that fails its BLAKE3 check aborts the transfer, and partial files are removed only after every writer has stopped. Finalize uses `MoveFileExW` **without** `MOVEFILE_REPLACE_EXISTING`. The conflict policy is rename (default), skip or fail |

@@ -21,13 +21,20 @@ crates/
     send.rs            sender: invitation auth, offer, pipelined chunk serving
     recv.rs            receiver: approval, plan, pipelined verified writes, finalize/cleanup
   dindu-cli/           `dindu` binary: id / send / receive / bench
+  dindu-ffi/           C ABI (cdylib + rlib) over dindu-core for the desktop app (§10)
+app-windows/
+  Dindufiles.Interop/        P/Invoke + SafeHandle wrapper; builds and ships dindu_ffi.dll
+  Dindufiles.Interop.Tests/  xunit: real transfers through P/Invoke
+  Dindufiles.App/            WinUI 3 desktop app (unpackaged)
+    Services/TransferHub.cs  sole owner of the native client; one UI-thread event/progress pump
+    Controls/TransferProgressView  shared progress/speed/ETA/connection panel (send and receive)
+    Views/SendView, ReceiveView    the two flows
+    AppInfo.cs               the single user-visible display name (public builds: "Dudufiles")
 (planned)
-  dindu-ffi/    C ABI for the desktop UI (M4)
   dindu-rendezvous/  self-hostable signaling (M2)
-  app-windows/  WinUI 3 / C# desktop shell (M4)
 ```
 
-The networking core has no UI dependency. The UI will talk to it through a narrow FFI/event API.
+The networking core has no UI dependency. The UI talks to it only through `dindu-ffi`.
 
 ## 2. Transport: iroh 1.5 (QUIC over noq, rustls TLS 1.3)
 Evaluated options:
@@ -73,8 +80,11 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
   - Rationale: TLS already authenticates bytes in transit. The chunk hashes guard against source changes during reads, storage errors, and future resume correctness.
 - **Source modification**: the sender re-checks size and mtime around each read. A mismatch is reported as `SourceChanged`, which currently aborts the whole transfer (per-file failure is planned, PLAN R-02).
 
-## 6. Desktop UI (M4, not built)
-**WinUI 3 (Windows App SDK) in C# on .NET 10**, calling `dindu-core` through a C ABI (`dindu-ffi`, generated with csbindgen or hand-rolled).
+## 6. Desktop UI (M4, first slice built)
+**WinUI 3 (Windows App SDK 1.8) in C# on .NET 10**, unpackaged (`WindowsPackageType=None`), calling `dindu-core` through a hand-written C ABI (`dindu-ffi`, §10).
+- Unpackaged means no MSIX or Store tooling is needed to build or run. It does require the **Windows App Runtime 1.8** on the machine (present here; the installer must bundle or bootstrap it, M7).
+- Both views stay alive and switch by visibility, so changing tabs never loses an active transfer.
+- File and folder pickers are classic `Windows.Storage.Pickers` parented with `InitializeWithWindow` (required for unpackaged apps).
 - Why: native Fluent controls, light/dark/high-contrast, high-DPI, accessibility (UIA), and tray support via H.NotifyIcon. The .NET 10 SDK is already installed.
 - Rejected:
   - Electron: memory and footprint.
@@ -97,12 +107,19 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | rand | CSPRNG secrets (OsRng-backed) |
 | thiserror / anyhow / tracing | errors and logging |
 | clap | CLI |
+| tokio-util | `CancellationToken` for operation cancellation (already a transitive dependency of iroh; no new crate) |
+| serde_json (ffi only) | JSON events across the C ABI; C# reads them with System.Text.Json. Postcard would need a second decoder in C#. |
+| Microsoft.WindowsAppSDK 1.8 (C#) | WinUI 3 |
+| xunit, Microsoft.NET.Test.Sdk (C#, test only) | interop tests |
 | tempfile (dev) | tests |
 
 ## 9. Resource ownership and lifecycles
 | Resource | Scope | Owner | Lifetime / cleanup |
 |---|---|---|---|
-| tokio runtime | process | CLI `main` (future: FFI host) | process |
+| tokio runtime | process | CLI `main`, or the FFI `Client` | process (`dindu_client_free` shuts it down with bounded waits) |
+| FFI `Client` | process | `TransferHub` (C# `SafeHandle`) | app lifetime; freeing cancels all ops and waits ≤3 s for cleanup |
+| Shared `Endpoint` (FFI) | process | FFI `Client`, bound lazily on first operation | closed on `dindu_client_free` |
+| FFI operation (`Op`) | per transfer | FFI `Client` op table | removed when its terminal event is emitted |
 | `Endpoint` (UDP sockets, TLS config) | process, per identity | caller; passed by reference to `serve_once` / `receive` | closed explicitly by caller (`endpoint.close()`) |
 | `Connection` | session (one invitation use) | `serve_once` / `receive` | closed with an application code on every exit path |
 | data stream + buffer pool (`PIPELINE_DEPTH + 1` chunk buffers) | per stream | stream task | dropped when the stream ends; reused per chunk |
@@ -113,3 +130,12 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 Concurrency limits: at most `MAX_DATA_STREAMS` (16) data streams per connection,
 enforced by QUIC stream credit, so receiver memory is bounded by
 `16 × (PIPELINE_DEPTH + 1) × chunk_size` regardless of file size.
+
+## 10. FFI boundary (`dindu-ffi`, ABI version 1)
+- **Shape:** a poll-based C ABI with no callbacks. The UI calls `dindu_*_start` and gets an operation ID back immediately. It then polls `dindu_poll_event` (UTF-8 JSON) and `dindu_progress` (a `#[repr(C)]` struct of atomics), answers offers with `dindu_respond`, and stops operations with `dindu_cancel`. No export blocks on network or disk; `dindu_client_free` is the exception and waits, bounded.
+- **Exactly one terminal event per operation** (`completed`, `declined`, `cancelled` or `failed`). A supervisor task maps the result, including a panic, to that event. Tested in Rust and C#.
+- **Panic safety:** every export runs inside `catch_unwind`, and an unwind becomes `DINDU_INTERNAL`. Null pointers and invalid UTF-8 return `DINDU_INVALID_ARG`.
+- **One invitation at a time per client:** two `serve_once` loops on one endpoint would steal each other's connections and bad-secret budget. A second `send_start` returns `DINDU_BUSY`. A dispatcher keyed on invitation would lift this (PLAN R-20).
+- **Cancellation:** sends are dropped through `select!`, which is safe because a sender writes nothing. Receives pass a `CancellationToken` into the core, so writers are stopped and drained and partial files removed before `cancelled` is emitted.
+- **Secrets:** `ticket` events carry the invitation secret. Events are never logged on either side.
+- **Event queue:** capped at 4096 non-terminal events. Terminal events are never dropped. Progress is polled, not evented, so the queue stays small.

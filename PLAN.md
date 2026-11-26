@@ -23,18 +23,19 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 | M1: Encrypted direct transport and CLI transfer | **Done**, verified by unit and in-process integration tests plus loopback benchmarks only. **No real two-machine transfer has been run yet.** |
 | M2: Internet connectivity (signaling, NAT traversal, pairing codes) | Not started |
 | M3: Production transfer engine (resume, persistence, reconnection) | Partially started. M1 already includes the pipelined multi-stream engine, directories, `.dindu-part` files and atomic finalize. Missing: resume, pause, reconnection, persistent state. |
-| M4: Windows desktop app | Not started. UI stack chosen (`ARCHITECTURE.md` §6). |
+| M4: Windows desktop app | **In progress.** First slice built (see §4.1): WinUI 3 app with send, receive, offer review, live progress, cancel and connection type, over a new `dindu-ffi` C ABI. Not yet built: trusted devices, settings, tray, notifications, QR codes, installer. |
 | M5: Relay and self-hosting | Not started |
 | M6: Optimization and security hardening | Not started. Single-connection throughput ceiling identified (§6.1, R-07). |
 | M7: Distribution | Not started. Public name must be **Dudufiles** (see naming rule above). |
 
 ### Immediate next steps
-1. **Real LAN test:** copy `dindu.exe` to a second Windows PC, run `send`/`receive`, and record iperf3 vs dindu throughput.
-2. **R-07 (perf):** profile the ~3 Gbit/s single-connection ceiling (noq datapath: GSO/USO, crypto, UDP syscalls) before tuning anything.
-3. **R-08 (perf):** small-file throughput. Batch many small files per request, then measure the fsync cost separately.
-4. **M3 resume:** a `.dindu-state` sidecar holding the manifest hash plus a verified-chunk bitmap; the receiver re-requests only missing chunks. Keep part files on failure once resume exists (see R-05).
-5. **M2:** relay-assisted hole punching behind explicit settings, with the "file data only over a direct path" gate (`ARCHITECTURE.md` §3), then PAKE pairing codes and a rendezvous service.
-6. Fuzz targets for `proto`/`manifest`/`sanitize` decoders (needs nightly + cargo-fuzz), and `cargo audit` in CI.
+1. **Real two-machine test** with the desktop app and the CLI: copy the release build to a second Windows PC, run iperf3 for a baseline, and record throughput.
+2. **M4 next slice:** trusted devices (remember peer IDs, approve-on-connect), settings (download folder, conflict default, port, expiry), tray icon and notifications, and an automated UI smoke test in the repo (T-09).
+3. **R-07 (perf):** profile the ~3 Gbit/s single-connection ceiling before tuning.
+4. **R-08 (perf):** batch small files per request, and measure fsync cost separately.
+5. **M3 resume:** a `.dindu-state` sidecar with a verified-chunk bitmap; keep part files once resume exists (R-05).
+6. **M2:** relay-assisted hole punching behind explicit settings, with the direct-data gate, then PAKE pairing codes.
+7. Fuzz targets (T-01) and `cargo audit` in CI.
 
 ---
 
@@ -77,12 +78,25 @@ Test levels: **U** = unit, **I** = in-process integration (two real iroh endpoin
 - [ ] Pause (M3)
 - [ ] Reconnection (M3)
 - [ ] Long-path (>260 chars) receive test (code uses verbatim paths; untested, see T-04)
+- [x] Receive cancellation through the core (`CancellationToken`): writers drained, partial files removed, `Cancelled` reported; CLI Ctrl-C uses it. **I** (`cancel_mid_transfer_cleans_up`)
+- [x] Bidirectional-override characters rejected in peer filenames. **U**
+
+### 4.1 Desktop app (M4, first slice)
+Test levels: **F** = Rust tests through the C ABI, **C** = C# xunit through P/Invoke, **G** = GUI driven by UI Automation on this machine (not in the repo yet, T-09).
+- [x] `dindu-ffi` C ABI: client lifecycle, device ID, send/receive start, offer respond, cancel, progress, JSON events; exactly one terminal event per op; busy second send; invalid arguments return error codes, never crash. **F** (5 tests)
+- [x] C# interop (`SafeHandle`, LibraryImport, UTF-8 marshalling, native DLL built by MSBuild and copied to output): Unicode folder transfer, stable device ID, single failed event for a bad ticket, bounded dispose with a running op. **C** (4 tests)
+- [x] App receive flow: paste invitation, choose folder (real folder picker), Connect, offer review (sender ID, connection type, file list, sizes), Accept, completion with Open folder. CLI → GUI, byte-identical, MOTW present. **G**
+- [x] App send flow: Add folder (real picker), Create invitation, ticket shown with Copy, recipient connects, completion. GUI → CLI, byte-identical. **G**
+- [x] Live progress (bytes, %, smoothed and average speed, ETA, files, connection) during a 2 GiB receive (about 165 MB/s loopback in the debug app build), and Cancel mid-transfer: state "Cancelled", partial file removed, sender sees "receiver stopped". **G**
+- [x] Window close with no active transfer exits in about 0.1 s. **G**
+- [ ] Never exercised: drag-and-drop onto the drop zone; **Add files** (multi-file picker); Decline button in the GUI (covered by F/C tests only); Copy buttons (clipboard); close-while-transferring confirmation dialog; the error InfoBars; light theme, high contrast, high DPI and keyboard-only use (not inspected).
+- Dark theme and Mica rendering inspected by screenshot only.
 
 ---
 
 ## 5. Known bugs and limitations
 - No NAT traversal or relay yet. Peers must be directly reachable (same LAN or a public address). The Windows Firewall prompts on first `send`.
-- No persistent resume. When the transfer fails in-process (network error, integrity failure), unfinished `.dindu-part` files are deleted and finalized files are kept. If the receiver **process is killed** (Ctrl-C, crash), `.dindu-part` files are left behind, and a rerun names its output `name (1)` because the part path is treated as taken (R-15).
+- No persistent resume. On an in-process failure or a cancel (CLI Ctrl-C, app Cancel or close), unfinished `.dindu-part` files are deleted and finalized files are kept. Only a **hard kill or crash** of the receiver leaves `.dindu-part` files, and a rerun then names its output `name (1)` (R-15, superseded by resume).
 - The sender handles one connection at a time, and an unauthenticated peer can hold the slot for up to the 15 s hello timeout (R-03).
 - Directory symlinks and junctions on the **sender** side are skipped, not followed (by design).
 - TOCTOU: a local attacker on the receiving machine who can swap a directory for a junction between the check and the create could redirect writes (R-04).
@@ -138,6 +152,14 @@ See `SECURITY.md`. Open items:
 | 2026-11-25 | `cargo test --release -p dindu-core --test transfer file_larger_than_4gib -- --ignored` | passed |
 | 2026-11-25 | Two-process CLI run: `dindu send` / `dindu receive` (same machine, LAN address 192.168.x) | passed: direct (local network), prompt shown, byte-identical, MOTW present, sender exit 0 |
 | 2026-11-25 | CLI `send --port 47901` / `receive --addr 127.0.0.1:47901 --yes` | passed; an invalid `--addr` is rejected by the argument parser |
+| 2026-11-25 | `cargo test --workspace` (after the M4 slice) | 26 unit + 9 core integration + 5 FFI passed, 1 ignored |
+| 2026-11-25 | `cargo clippy --workspace --all-targets`, `cargo fmt --check` | clean |
+| 2026-11-25 | `dotnet build Dindufiles.App -p:Platform=x64` | 0 warnings, 0 errors |
+| 2026-11-25 | `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | 4 passed |
+| 2026-11-25 | GUI via UI Automation (CLI↔GUI both directions, 2 GiB progress + cancel, close) | passed (see §4.1 **G**). The cancel run wrote its partial file to the real Downloads folder because restarting the app reset the destination; that partial file was removed on cancel, and Downloads was verified clean. |
+| 2026-11-25 | `cargo test --workspace` (after review fixes) | 26 unit + 10 core integration + 5 FFI passed, 1 ignored |
+| 2026-11-25 | `dotnet list package --vulnerable --include-transitive` (App, Interop.Tests) | no vulnerable packages |
+| 2026-11-25 | `cargo audit` (after adding tokio-util/serde_json, 390 crates) | 0 vulnerabilities, same 11 warnings (R-14) |
 | 2026-11-25 | `cargo audit` | 0 vulnerabilities; 11 warnings: `heapless 0.7.17` unsound ×9 and `atomic-polyfill` unmaintained, both via `postcard` (also used by iroh-relay); `chrono` unmaintained (transitive). See R-14. |
 
 ---
@@ -158,6 +180,15 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | F-07 | Low | Silently swallowed `set_modified` error. | Logged as a warning (non-fatal by design). | n/a |
 | F-08 | Low | Duplicate positional-I/O helpers (`read_exact_at` in send, `write_all_at` in recv); duplicate `DEPTH` constants; `is_reparse` owned by `manifest` but used by `fsutil` (back-dependency). | One canonical copy each in `fsutil` / `lib.rs` (`PIPELINE_DEPTH`). | Existing suite |
 | F-09 | Low | Hand-rolled PRNG in the CLI duplicating the existing `rand` dependency; unused CLI deps (`iroh`, `tracing`, `data-encoding`). | Uses `rand::StdRng`; unused deps removed. | Build plus bench |
+| F-11 | Medium | **R-15 (CLI part):** a killed or Ctrl-C'd CLI receiver left `.dindu-part` files. | Core `CancellationToken` through the failure path; CLI Ctrl-C cancels it. (Hard kills still leave parts; resume will own that, R-05.) | `cancel_mid_transfer_cleans_up` |
+| F-12 | Medium | **R-17 (most):** `Plan::build`, zero-length finalize (fsync) and `cleanup` ran on async executor threads. | Moved to `spawn_blocking`. | Existing suite |
+| F-13 | Medium | Peer filenames could contain bidi overrides that disguise extensions in the approval UI. | Rejected in `sanitize::check_component`. | `rejects_bidi_spoofing` |
+| F-14 | Low | App accessibility: icon-and-text buttons (Add files, Add folder, Copy) had no accessible name, so screen readers announced nothing. Found while driving the UI with UI Automation. | `AutomationProperties.Name` on each. | **G** |
+| F-15 | Low | App layout: content was shifted and clipped by a `MaxWidth`/`Stretch` Grid inside the ScrollViewer (WinUI layout quirk). | Removed the wrapper. | **G** (screenshots) |
+| F-16 | Medium | **Sender progress over 100%:** counters weren't reset when a receiver reconnected after an interrupted attempt (seen at 106%). | `Progress::restart()` per accepted connection. | `reconnect_after_interrupted_attempt_resets_sender_progress` (reproduced first, then fixed) |
+| F-17 | Medium | **Offer list could hide an extension:** rows trimmed with an ellipsis, so `invoice.pdf<spaces>.exe` could show as `invoice.pdf…`. | Rows wrap instead of trimming. | Not automated |
+| F-18 | Low | A dropped connection was shown as "Rejected a connection attempt". | New `connection_lost` event; the app restarts its progress view and says the invitation is still valid. | FFI build; not exercised in the GUI |
+| F-19 | Low | Cancel and failure messages said partial files were removed, but finalized files are kept. | Messages now say exactly that. | n/a |
 | F-10 | Low | `SendOptions` passed by reference despite being a tiny value type (forced temporaries at every call site). | `Copy`, passed by value. | Build |
 
 ### 9.2 Open issues
@@ -176,11 +207,20 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | R-11 | Low | M6 | Dependencies | iroh compiles its relay client (reqwest, hyper, tokio-websockets) even with relays disabled, and duplicate crate versions exist (base64, cpufeatures, crypto-common). | Binary size and attack surface. | Revisit when M2 enables relays (then needed). Track iroh feature flags upstream. |
 | R-12 | Low | M6 | Security | `iroh::SecretKey` zeroization on drop is unverified, and copies exist in iroh internals. | Key material may linger in freed memory. | Verify ed25519-dalek `zeroize` feature in the dependency graph and document it. |
 | R-14 | Low | M6 | Dependencies | `cargo audit`: `heapless 0.7.17` (9 unsoundness advisories RUSTSEC-2026-0574..0582) and unmaintained `atomic-polyfill`, pulled in by `postcard 1.2` (ours and iroh-relay's); unmaintained `chrono` (transitive). Our code uses only postcard's `std` (de)serialization, not the affected heapless types. | Low practical exposure, but noisy and must be tracked. | Watch for a postcard release on heapless ≥0.9.4; add `cargo audit` to CI with these advisories documented, not blanket-ignored. |
-| R-15 | Medium | M3 | Reliability | Receiver has no Ctrl-C/kill handling: cleanup runs only on in-process errors, so killed receivers leave `.dindu-part` files that later force `name (1)` renames. | Clutter and confusing names after interruptions. | Superseded by M3 resume (parts become resumable state). Until then, handle Ctrl-C in the CLI by cancelling through the core API. |
+| R-15 | Medium (CLI Ctrl-C fixed, F-11) | M3 | Reliability | Receiver has no Ctrl-C/kill handling: cleanup runs only on in-process errors, so killed receivers leave `.dindu-part` files that later force `name (1)` renames. | Clutter and confusing names after interruptions. | Superseded by M3 resume (parts become resumable state). Until then, handle Ctrl-C in the CLI by cancelling through the core API. |
 | R-16 | Medium | M3 | Reliability | No receive-side liveness timeouts. A writer failure surfaces only when that worker's network loop returns, so a sender that stalls after sending a bad chunk keeps the receiver waiting until the QUIC idle timeout (iroh default, value not yet checked). | Hung transfers. | Check the iroh idle and keep-alive defaults. Propagate writer failure to the network loop (cancel signal). Add a per-request progress timeout. |
-| R-17 | Medium | M3 | Performance/AGENTS §6 | Blocking filesystem work runs on async executor threads: `Plan::build` (directory creation and existence checks), zero-length `finalize` (now with fsync), and `cleanup`. | Stalls the runtime on directories with 100k entries or slow disks. | Move these into `spawn_blocking`. |
+| R-17 | Low (mostly fixed, F-12; remaining: per-file `finalize` is already on writer threads) | M3 | Performance/AGENTS §6 | Blocking filesystem work runs on async executor threads: `Plan::build` (directory creation and existence checks), zero-length `finalize` (now with fsync), and `cleanup`. | Stalls the runtime on directories with 100k entries or slow disks. | Move these into `spawn_blocking`. |
 | R-18 | Low | M3 | Correctness | The sender never applies its own manifest limits (entry count, encoded size ≤64 MiB) in `manifest::build`, so an oversized share fails only at the receiver. | Confusing failure after the invitation is shared. | Validate in `build` (reuse `Manifest::validate`) and report it to the user. |
 | R-19 | Low | M3 | Correctness | `fold_key` uses Unicode `to_uppercase`, which folds more than NTFS does (`ß`→`SS`). The sender may skip, or the receiver reject, two legitimately distinct names. | Rare false "duplicate" errors. | Use simple per-character uppercasing that matches the NTFS upcase table more closely, and document the residual mismatch. |
+| R-20 | Medium | M4 | Architecture | One active invitation per client/endpoint (FFI returns BUSY), because `serve_once` owns `endpoint.accept()`. | The user can't offer two different shares at once. | An accept dispatcher on the shared endpoint that routes connections to invitations by secret after Hello. |
+| R-21 | Medium | M7 | Distribution | The app needs the Windows App Runtime 1.8 (unpackaged). It's installed here, but not on a clean PC. | The app won't start on a machine without the runtime. | The installer bootstraps the runtime, or use a self-contained Windows App SDK deployment. Decide in M7. |
+| R-22 | Low | M4 | UX/correctness | The sender's "completed" event `elapsed_ms` includes time spent waiting for the recipient. The app ignores it and measures from the first byte, but the field is misleading. | Wrong numbers for future consumers. | Measure from Accept in `run_send`. |
+| R-23 | Medium | M7 | Naming | The internal name is baked into protocol and on-disk identifiers: ALPN `dindufiles/xfer/1`, the ticket prefix `dindu1`, the `.dindu-part` suffix, `%APPDATA%\Dindufiles`, the DPAPI entropy string and exe names. Changing any of them after a public release breaks compatibility or orphans identities. | A public "Dudufiles" release would either expose the internal name in these identifiers or break existing users. | **Owner decision needed before the first public release:** keep these as invisible internal identifiers, or rename them now while nothing is released. The UI name is a single constant (`AppInfo.DisplayName`). |
+| R-24 | Medium | M4 | Security/UX | Only the first 200 offered entries are listed before Accept; the rest show as "…and N more". | The user can't inspect everything they approve in large offers. | A scrollable full list (lazy-loaded through a paged FFI call), plus a summary by file type with executables highlighted. |
+| R-25 | Medium | M4 | Reliability | Unhandled exceptions in the event pump or in `async void` handlers (for example a picker failure) would crash the app. | App crash. | Try/catch at each `async void` boundary and in `Pump`, routed to the error InfoBar; plus an `UnhandledException` handler. |
+| R-26 | Medium | M4 | Identity | The app, a second app instance and a CLI using the default identity all share one key file and run separate endpoints with the same ID. Self-connect behaviour is untested. | Confusing failures; peers see two devices with one ID. | Single-instance guard (activate the existing window). Test self-connect and document it. |
+| R-27 | Low | M4 | UX | Cancel racing completion: a cancel that lands as the last file finishes reports "cancelled" although everything was saved. The sender's file count stays 0 until completion. The app has no field for extra sender addresses (FFI supports it). | Misleading status. | Report "completed" when all files are finalized. Count sender files per finished file. Add an "Advanced: sender address" field. |
+| R-28 | Low | M7 | Build | The Release configuration of the app (with the `cargo build --release` step in the csproj) has never been built or run, and there is no solution file. | Release packaging untested. | Add `app-windows/Dindufiles.slnx` and a Release build to the checks. |
 | R-13 | Low | M4 | Privacy | The ticket includes all local addresses, including link-local and VPN. | Reveals network topology to the recipient. | Option to restrict advertised interfaces. |
 
 ### 9.3 Missing regression tests
@@ -193,4 +233,6 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | T-05 | Medium | A receiver opening more than 16 data streams is limited by QUIC credit, and sender memory stays bounded. |
 | T-06 | Medium | Network drop mid-transfer (close the sender endpoint) leaves the receiver clean: error reported, no part files. |
 | T-08 | Medium | Multi-stream failure race: several streams in flight while one chunk fails verification. Assert no part file reappears and nothing is finalized after the error (regression for F-01). |
+| T-09 | Medium | Commit an automated GUI smoke test (UI Automation: receive, send, cancel, close) so the **G**-level checks in §4.1 are reproducible. Folder pickers need the keyboard path: their bottom bar isn't exposed to UIA. |
+| T-10 | Low | C# test for `Cancel` mid-transfer and for `Respond(false)` through P/Invoke (covered in Rust only). |
 | T-07 | Low | `Reject(Expired)` path when expiry happens between accept and Hello (needs an injectable clock). |

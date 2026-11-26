@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 iroh.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 blake3.workspace = true
 serde.workspace = true
 postcard.workspace = true

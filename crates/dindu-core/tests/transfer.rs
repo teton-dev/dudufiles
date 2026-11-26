@@ -8,7 +8,7 @@ use std::{
 };
 
 use dindu_core::{
-    Endpoint, EndpointAddr, Progress, SecretKey,
+    CancellationToken, Endpoint, EndpointAddr, Progress, SecretKey,
     fsutil::ConflictPolicy,
     manifest::{self, Entry, EntryKind, Manifest},
     net::{self, NetConfig},
@@ -123,6 +123,7 @@ async fn run(
         &p.ticket,
         opts,
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async move |_| approve,
     );
     let (s, r) = tokio::join!(tokio::time::timeout(Duration::from_secs(60), s), r);
@@ -250,6 +251,7 @@ async fn never_overwrites_existing_files() {
         &p.ticket,
         o,
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async |_| true,
     )
     .await;
@@ -309,6 +311,7 @@ async fn wrong_secret_rejected_and_revoked_after_limit() {
             &forged,
             ReceiveOptions::new(&dest),
             Arc::new(Progress::default()),
+            CancellationToken::new(),
             async |_| true,
         )
         .await;
@@ -394,6 +397,7 @@ async fn wrong_peer_identity_fails_tls() {
             &t,
             ReceiveOptions::new(tmp.path()),
             Arc::new(Progress::default()),
+            CancellationToken::new(),
             async |_| true,
         ),
     )
@@ -436,6 +440,7 @@ async fn malicious_offer(
         &p.ticket,
         ReceiveOptions::new(&dest),
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async |_| true,
     )
     .await;
@@ -551,6 +556,7 @@ async fn corrupted_chunk_is_never_finalized() {
         &p.ticket,
         ReceiveOptions::new(&dest),
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async |_| true,
     )
     .await;
@@ -562,6 +568,143 @@ async fn corrupted_chunk_is_never_finalized() {
         "corrupt file must not be finalized"
     );
     assert!(no_part_files(&dest), "partial file must be cleaned up");
+}
+
+/// Cancelling mid-transfer stops all writers, removes partial files, finalizes
+/// nothing further and reports `Cancelled` (not a generic failure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_mid_transfer_cleans_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("big.bin");
+    write_pattern(&src, 256 * 1024 * 1024, 5);
+    let dest = tmp.path().join("dest");
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 64 * 1024).unwrap());
+    let sender = p.sender.clone();
+    let ticket = p.ticket.clone();
+    let st = tokio::spawn(async move {
+        send::serve_once(
+            &sender,
+            lm,
+            &ticket,
+            SendOptions::default(),
+            Arc::new(Progress::default()),
+            None,
+        )
+        .await
+    });
+    let progress = Arc::new(Progress::default());
+    let cancel = CancellationToken::new();
+    let watcher = {
+        let (progress, cancel) = (progress.clone(), cancel.clone());
+        tokio::spawn(async move {
+            while progress.bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        })
+    };
+    let mut opts = ReceiveOptions::new(&dest);
+    opts.streams = 4;
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        recv::receive(
+            &p.receiver,
+            &p.ticket,
+            opts,
+            progress.clone(),
+            cancel,
+            async |_| true,
+        ),
+    )
+    .await
+    .expect("cancel must not hang");
+    watcher.await.unwrap();
+    let err = r.unwrap_err();
+    assert!(
+        err.is::<dindu_core::Cancelled>(),
+        "expected Cancelled, got {err:#}"
+    );
+    let done = progress.bytes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        done < 256 * 1024 * 1024,
+        "cancel landed after completion; test proves nothing"
+    );
+    assert!(no_part_files(&dest), "partial files must be removed");
+    assert!(!dest.join("big.bin").exists());
+    st.abort();
+}
+
+/// A receiver that drops mid-transfer and reconnects with the same (still valid)
+/// ticket must complete, and the sender's counters must describe only the
+/// successful attempt (never more than 100%).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_after_interrupted_attempt_resets_sender_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("big.bin");
+    let size = 64 * 1024 * 1024u64;
+    write_pattern(&src, size, 6);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 64 * 1024).unwrap());
+    let send_progress = Arc::new(Progress::default());
+    let st = {
+        let (sender, ticket, sp) = (p.sender.clone(), p.ticket.clone(), send_progress.clone());
+        tokio::spawn(async move {
+            send::serve_once(&sender, lm, &ticket, SendOptions::default(), sp, None).await
+        })
+    };
+
+    // Attempt 1: cancelled once data flows.
+    let recv_progress = Arc::new(Progress::default());
+    let cancel = CancellationToken::new();
+    let watcher = {
+        let (rp, c) = (recv_progress.clone(), cancel.clone());
+        tokio::spawn(async move {
+            while rp.bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            c.cancel();
+        })
+    };
+    let r1 = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        ReceiveOptions::new(tmp.path().join("d1")),
+        recv_progress,
+        cancel,
+        async |_| true,
+    )
+    .await;
+    watcher.await.unwrap();
+    assert!(r1.unwrap_err().is::<dindu_core::Cancelled>());
+
+    // Attempt 2: same ticket, completes.
+    let r2 = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        ReceiveOptions::new(tmp.path().join("d2")),
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+        async |_| true,
+    )
+    .await;
+    r2.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), st)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+    let (bytes, total, files, total_files) = send_progress.snapshot();
+    assert_eq!(total, size);
+    assert_eq!(bytes, size, "sender progress must restart per connection");
+    assert!(files <= total_files);
+    assert_eq!(
+        hash_file(&src),
+        hash_file(&tmp.path().join("d2").join("big.bin"))
+    );
 }
 
 /// > 4 GiB file (sparse source). Slow: run with `cargo test -- --ignored`.
@@ -598,6 +741,7 @@ async fn file_larger_than_4gib() {
         &p.ticket,
         ReceiveOptions::new(&dest),
         Arc::new(Progress::default()),
+        CancellationToken::new(),
         async |_| true,
     );
     let (s, r) = tokio::join!(s, r);

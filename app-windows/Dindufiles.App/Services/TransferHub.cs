@@ -1,0 +1,80 @@
+using Dindufiles.Interop;
+using Microsoft.UI.Dispatching;
+
+namespace Dindufiles.App.Services;
+
+/// <summary>Callbacks for one operation; always invoked on the UI thread.</summary>
+public sealed record OperationObserver(Action<DinduEvent> OnEvent, Action<TransferProgress> OnProgress);
+
+/// <summary>
+/// The app's single owner of the native client. One UI-thread timer polls events
+/// and progress for all operations and routes them to their observers, so views
+/// never call into the core from other threads or run their own pumps.
+/// </summary>
+public sealed class TransferHub : IDisposable
+{
+    private static readonly TimeSpan PumpInterval = TimeSpan.FromMilliseconds(100);
+    private readonly DinduClient _client;
+    private readonly DispatcherQueueTimer _timer;
+    private readonly Dictionary<ulong, OperationObserver> _observers = [];
+    private bool _disposed;
+
+    private TransferHub(DinduClient client, DispatcherQueue dispatcher)
+    {
+        _client = client;
+        _timer = dispatcher.CreateTimer();
+        _timer.Interval = PumpInterval;
+        _timer.Tick += (_, _) => Pump();
+        _timer.Start();
+    }
+
+    public static TransferHub Create(DispatcherQueue dispatcher) => new(DinduClient.Create(), dispatcher);
+
+    public string DeviceId => _client.DeviceId;
+
+    public bool HasActiveOperations => _observers.Count > 0;
+
+    public ulong StartSend(IEnumerable<string> paths, uint expiresMinutes, OperationObserver observer)
+    {
+        ulong op = _client.StartSend(paths, expiresMinutes);
+        _observers[op] = observer;
+        return op;
+    }
+
+    public ulong StartReceive(string ticket, string destDir, ConflictPolicy conflict, OperationObserver observer)
+    {
+        ulong op = _client.StartReceive(ticket, destDir, conflict);
+        _observers[op] = observer;
+        return op;
+    }
+
+    public bool Respond(ulong op, bool accept) => _client.Respond(op, accept);
+
+    public bool Cancel(ulong op) => _client.Cancel(op);
+
+    private void Pump()
+    {
+        // Registration happens on this thread right after Start*, so no event
+        // can arrive for an operation before its observer exists.
+        while (_client.TryPollEvent(out var ev))
+        {
+            if (!_observers.TryGetValue(ev!.Op, out var obs)) continue;
+            if (ev.IsTerminal) _observers.Remove(ev.Op);
+            obs.OnEvent(ev);
+        }
+        foreach (var (op, obs) in _observers)
+        {
+            if (_client.TryGetProgress(op, out var p)) obs.OnProgress(p);
+        }
+    }
+
+    /// <summary>Cancels everything and waits (bounded) for partial files to be cleaned up.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _timer.Stop();
+        _observers.Clear();
+        _client.Dispose();
+    }
+}

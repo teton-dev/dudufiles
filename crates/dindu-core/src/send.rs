@@ -116,6 +116,9 @@ pub async fn serve_once(
             }
         };
         let peer = conn.remote_id();
+        // Each attempt starts from zero; an earlier interrupted attempt must not
+        // inflate progress past 100%.
+        progress.restart();
         emit(SendEvent::Connected {
             peer,
             path: path_kind(&conn).0,

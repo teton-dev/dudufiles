@@ -1,3 +1,8 @@
 /target
 *.dindu-part
 /bench-data
+
+# .NET build output
+app-windows/**/bin/
+app-windows/**/obj/
+*.user
