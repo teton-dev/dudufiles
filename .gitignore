@@ -6,3 +6,4 @@
 app-windows/**/bin/
 app-windows/**/obj/
 *.user
+/dist

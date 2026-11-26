@@ -1,6 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!-- User-visible brand. Development builds say "Dindufiles"; public releases
+         must pass -p:BrandName=Dudufiles (scripts/package-release.ps1 does).
+         It sets the exe name, file properties and AppInfo.DisplayName. -->
+    <BrandName Condition="'$(BrandName)' == ''">Dindufiles</BrandName>
+    <Version Condition="'$(Version)' == ''">0.1.0</Version>
+
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
@@ -8,16 +14,27 @@
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
-    <!-- Unpackaged: uses the installed Windows App Runtime 1.8. -->
+    <!-- Unpackaged. Dev builds use the installed Windows App Runtime; release
+         packages are published self-contained (no runtime install needed). -->
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Without this, `dotnet publish` omits the app's own .pri/.xbf resources for
+         unpackaged apps and the published exe crashes at startup (seen 2026-11-25). -->
+    <EnableMsixTooling>true</EnableMsixTooling>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- Required by source-generated [LibraryImport] (shell32/user32 helpers). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Dindufiles.App</RootNamespace>
-    <AssemblyName>Dindufiles</AssemblyName>
+    <AssemblyName>$(BrandName)</AssemblyName>
+    <Product>$(BrandName)</Product>
+    <AssemblyTitle>$(BrandName)</AssemblyTitle>
+    <Description>Direct, encrypted file transfers between PCs</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="DisplayName" Value="$(BrandName)" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />

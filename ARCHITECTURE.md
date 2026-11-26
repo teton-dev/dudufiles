@@ -29,7 +29,8 @@ app-windows/
     Services/TransferHub.cs  sole owner of the native client; one UI-thread event/progress pump
     Controls/TransferProgressView  shared progress/speed/ETA/connection panel (send and receive)
     Views/SendView, ReceiveView    the two flows
-    AppInfo.cs               the single user-visible display name (public builds: "Dudufiles")
+    AppInfo.cs               user-visible name/version, read from the BrandName build property
+scripts/package-release.ps1  self-contained Release publish + zip (public brand Dudufiles)
 (planned)
   dindu-rendezvous/  self-hostable signaling (M2)
 ```
@@ -84,6 +85,8 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
 **WinUI 3 (Windows App SDK 1.8) in C# on .NET 10**, unpackaged (`WindowsPackageType=None`), calling `dindu-core` through a hand-written C ABI (`dindu-ffi`, §10).
 - Unpackaged means no MSIX or Store tooling is needed to build or run. It does require the **Windows App Runtime 1.8** on the machine (present here; the installer must bundle or bootstrap it, M7).
 - Both views stay alive and switch by visibility, so changing tabs never loses an active transfer.
+- **Branding:** the `BrandName` MSBuild property (default `Dindufiles`) sets the exe name, file version info and `AppInfo.DisplayName`. Public packages are built with `BrandName=Dudufiles`. Protocol and on-disk identifiers stay internal (PLAN naming rule).
+- **Release packaging:** self-contained publish (`SelfContained` + `WindowsAppSDKSelfContained`), so users install nothing. `EnableMsixTooling=true` is required, or publish omits the app's PRI resources and the exe crashes at startup.
 - File and folder pickers are classic `Windows.Storage.Pickers` parented with `InitializeWithWindow` (required for unpackaged apps).
 - Why: native Fluent controls, light/dark/high-contrast, high-DPI, accessibility (UIA), and tray support via H.NotifyIcon. The .NET 10 SDK is already installed.
 - Rejected:

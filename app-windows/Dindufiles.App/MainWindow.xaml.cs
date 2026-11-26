@@ -16,7 +16,7 @@ public sealed partial class MainWindow : Window
     {
         _hub = hub;
         InitializeComponent();
-        Title = AppInfo.DisplayName;
+        Title = $"{AppInfo.DisplayName} {AppInfo.Version}";
         TitleText.Text = AppInfo.DisplayName;
         DeviceText.Text = Format.ShortId(hub.DeviceId);
         SendPage.Attach(hub);

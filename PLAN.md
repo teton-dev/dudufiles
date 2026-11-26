@@ -8,6 +8,14 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 > **Naming rule (from the project owner):** "Dindufiles" is the internal/development name only.
 > Any public release (GitHub repository, installers, binaries, store listings, docs for users)
 > must use the name **Dudufiles**. Nothing has been published yet.
+>
+> **Decided 2026-11-25 (owner):** protocol and on-disk identifiers keep the internal name
+> as hidden implementation details: ALPN `dindufiles/xfer/1`, ticket prefix `dindu1`,
+> `.dindu-part`, `%APPDATA%\Dindufiles`, the DPAPI entropy string, and crate/binary names.
+> Only user-visible branding (`AppInfo.DisplayName`, window titles, installer and store names,
+> user docs, release artifact names) must say **Dudufiles** in public builds.
+> Where an internal identifier is visible to users (for example the `dindu1` prefix in invitations or
+> the `.dindu-part` suffix), that is accepted.
 
 > Note: the original requirements document was cut off partway through
 > "Milestone 7: Distribution" (it ends at "Establish signed release"). Anything
@@ -26,7 +34,7 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 | M4: Windows desktop app | **In progress.** First slice built (see §4.1): WinUI 3 app with send, receive, offer review, live progress, cancel and connection type, over a new `dindu-ffi` C ABI. Not yet built: trusted devices, settings, tray, notifications, QR codes, installer. |
 | M5: Relay and self-hosting | Not started |
 | M6: Optimization and security hardening | Not started. Single-connection throughput ceiling identified (§6.1, R-07). |
-| M7: Distribution | Not started. Public name must be **Dudufiles** (see naming rule above). |
+| M7: Distribution | **Started:** `scripts/package-release.ps1` builds a self-contained, unsigned `Dudufiles-<ver>-win-x64.zip` (see §4.2). Not done: code signing, installer, auto-update, ARM64. Public name must be **Dudufiles** (see naming rule above). |
 
 ### Immediate next steps
 1. **Real two-machine test** with the desktop app and the CLI: copy the release build to a second Windows PC, run iperf3 for a baseline, and record throughput.
@@ -80,6 +88,13 @@ Test levels: **U** = unit, **I** = in-process integration (two real iroh endpoin
 - [ ] Long-path (>260 chars) receive test (code uses verbatim paths; untested, see T-04)
 - [x] Receive cancellation through the core (`CancellationToken`): writers drained, partial files removed, `Cancelled` reported; CLI Ctrl-C uses it. **I** (`cancel_mid_transfer_cleans_up`)
 - [x] Bidirectional-override characters rejected in peer filenames. **U**
+
+### 4.2 Release packaging (M7, first step)
+- [x] `scripts/package-release.ps1`: `dotnet publish` Release, **self-contained** (.NET + Windows App SDK runtimes bundled), brand **Dudufiles** via `-p:BrandName`, version from `Cargo.toml`. Symbols are moved to `dist/symbols/`. The zip includes README.txt and THIRD-PARTY-LICENSES.txt, and the script writes a SHA-256 file.
+- [x] `Dudufiles-0.1.0-win-x64.zip`: 90 MB, 512 files. Extracted to a fresh folder it starts as "Dudufiles 0.1.0", and coreclr, the Windows App Runtime, Microsoft.UI.Xaml and dindu_ffi all load **from the extracted folder** (not the installed runtime). It received a CLI transfer: byte-identical, MOTW present. **G**
+- [x] Bug found: `dotnet publish` omitted the app's `.pri`/`.xbf` resources for the unpackaged app, so the published exe crashed at startup (`0xc000027b` in Microsoft.UI.Xaml.dll). Fixed with `EnableMsixTooling=true`, verified by rerunning the package and the launch test.
+- [ ] Not verified on a clean PC without the Windows App Runtime or .NET installed (the module-origin check is indirect evidence).
+- [ ] Unsigned: SmartScreen will warn. Code signing is still open (R-29).
 
 ### 4.1 Desktop app (M4, first slice)
 Test levels: **F** = Rust tests through the C ABI, **C** = C# xunit through P/Invoke, **G** = GUI driven by UI Automation on this machine (not in the repo yet, T-09).
@@ -160,6 +175,7 @@ See `SECURITY.md`. Open items:
 | 2026-11-25 | `cargo test --workspace` (after review fixes) | 26 unit + 10 core integration + 5 FFI passed, 1 ignored |
 | 2026-11-25 | `dotnet list package --vulnerable --include-transitive` (App, Interop.Tests) | no vulnerable packages |
 | 2026-11-25 | `cargo audit` (after adding tokio-util/serde_json, 390 crates) | 0 vulnerabilities, same 11 warnings (R-14) |
+| 2026-11-25 | `scripts/package-release.ps1` + fresh extraction launch + CLI→packaged app transfer | passed (after the EnableMsixTooling fix; the first package crashed on start) |
 | 2026-11-25 | `cargo audit` | 0 vulnerabilities; 11 warnings: `heapless 0.7.17` unsound ×9 and `atomic-polyfill` unmaintained, both via `postcard` (also used by iroh-relay); `chrono` unmaintained (transitive). See R-14. |
 
 ---
@@ -213,14 +229,15 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | R-18 | Low | M3 | Correctness | The sender never applies its own manifest limits (entry count, encoded size ≤64 MiB) in `manifest::build`, so an oversized share fails only at the receiver. | Confusing failure after the invitation is shared. | Validate in `build` (reuse `Manifest::validate`) and report it to the user. |
 | R-19 | Low | M3 | Correctness | `fold_key` uses Unicode `to_uppercase`, which folds more than NTFS does (`ß`→`SS`). The sender may skip, or the receiver reject, two legitimately distinct names. | Rare false "duplicate" errors. | Use simple per-character uppercasing that matches the NTFS upcase table more closely, and document the residual mismatch. |
 | R-20 | Medium | M4 | Architecture | One active invitation per client/endpoint (FFI returns BUSY), because `serve_once` owns `endpoint.accept()`. | The user can't offer two different shares at once. | An accept dispatcher on the shared endpoint that routes connections to invitations by secret after Hello. |
-| R-21 | Medium | M7 | Distribution | The app needs the Windows App Runtime 1.8 (unpackaged). It's installed here, but not on a clean PC. | The app won't start on a machine without the runtime. | The installer bootstraps the runtime, or use a self-contained Windows App SDK deployment. Decide in M7. |
+| R-21 | Resolved for the zip (self-contained publish, §4.2) | M7 | Distribution | The app needs the Windows App Runtime 1.8 (unpackaged). It's installed here, but not on a clean PC. | The app won't start on a machine without the runtime. | The installer bootstraps the runtime, or use a self-contained Windows App SDK deployment. Decide in M7. |
 | R-22 | Low | M4 | UX/correctness | The sender's "completed" event `elapsed_ms` includes time spent waiting for the recipient. The app ignores it and measures from the first byte, but the field is misleading. | Wrong numbers for future consumers. | Measure from Accept in `run_send`. |
-| R-23 | Medium | M7 | Naming | The internal name is baked into protocol and on-disk identifiers: ALPN `dindufiles/xfer/1`, the ticket prefix `dindu1`, the `.dindu-part` suffix, `%APPDATA%\Dindufiles`, the DPAPI entropy string and exe names. Changing any of them after a public release breaks compatibility or orphans identities. | A public "Dudufiles" release would either expose the internal name in these identifiers or break existing users. | **Owner decision needed before the first public release:** keep these as invisible internal identifiers, or rename them now while nothing is released. The UI name is a single constant (`AppInfo.DisplayName`). |
+| R-23 | Resolved | M7 | Naming | Internal name is baked into protocol and on-disk identifiers. | n/a | **Decided 2026-11-25 by the owner: keep them as hidden internal identifiers** (see the naming rule at the top). Public builds change only user-visible branding. |
 | R-24 | Medium | M4 | Security/UX | Only the first 200 offered entries are listed before Accept; the rest show as "…and N more". | The user can't inspect everything they approve in large offers. | A scrollable full list (lazy-loaded through a paged FFI call), plus a summary by file type with executables highlighted. |
 | R-25 | Medium | M4 | Reliability | Unhandled exceptions in the event pump or in `async void` handlers (for example a picker failure) would crash the app. | App crash. | Try/catch at each `async void` boundary and in `Pump`, routed to the error InfoBar; plus an `UnhandledException` handler. |
 | R-26 | Medium | M4 | Identity | The app, a second app instance and a CLI using the default identity all share one key file and run separate endpoints with the same ID. Self-connect behaviour is untested. | Confusing failures; peers see two devices with one ID. | Single-instance guard (activate the existing window). Test self-connect and document it. |
 | R-27 | Low | M4 | UX | Cancel racing completion: a cancel that lands as the last file finishes reports "cancelled" although everything was saved. The sender's file count stays 0 until completion. The app has no field for extra sender addresses (FFI supports it). | Misleading status. | Report "completed" when all files are finalized. Count sender files per finished file. Add an "Advanced: sender address" field. |
-| R-28 | Low | M7 | Build | The Release configuration of the app (with the `cargo build --release` step in the csproj) has never been built or run, and there is no solution file. | Release packaging untested. | Add `app-windows/Dindufiles.slnx` and a Release build to the checks. |
+| R-28 | Low (Release config now built and run via the package script; solution file still missing) | M7 | Build | The Release configuration of the app (with the `cargo build --release` step in the csproj) has never been built or run, and there is no solution file. | Release packaging untested. | Add `app-windows/Dindufiles.slnx` and a Release build to the checks. |
+| R-29 | High (before public release) | M7 | Legal/Distribution | (a) The project's own license (`MIT OR Apache-2.0` in Cargo.toml) was set by the assistant and **not chosen by the owner**, and there are no LICENSE files. (b) THIRD-PARTY-LICENSES.txt lists names, versions and SPDX licenses only; MIT/Apache/ISC/BSD require shipping the license texts and copyright notices. (c) The binaries are not code-signed. | Public distribution would not meet third-party license terms, and users get SmartScreen warnings. | Owner picks the project license; generate full notices (for example cargo-about plus NuGet license texts); get a code-signing certificate and sign in the package script. |
 | R-13 | Low | M4 | Privacy | The ticket includes all local addresses, including link-local and VPN. | Reveals network topology to the recipient. | Option to restrict advertised interfaces. |
 
 ### 9.3 Missing regression tests
