@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
         SendPage.Attach(hub);
         ReceivePage.Attach(hub);
         AppWindow.Resize(new SizeInt32(900, 760));
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         AppWindow.Closing += OnClosing;
         Closed += (_, _) => _hub.Dispose();
     }

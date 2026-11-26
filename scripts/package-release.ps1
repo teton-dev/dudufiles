@@ -42,12 +42,21 @@ foreach ($p in @($stage, $symbols, $zip, "$zip.sha256")) {
 New-Item -ItemType Directory -Force $stage, $symbols | Out-Null
 
 # 1. Publish (the Interop project runs `cargo build -p dindu-ffi --release` itself).
+#    Self-contained publishes are IL-trimmed (Dindufiles.App.csproj).
 $proj = Join-Path $repo 'app-windows\Dindufiles.App\Dindufiles.App.csproj'
 dotnet publish $proj -c Release -r win-x64 -p:Platform=x64 `
     -p:SelfContained=true -p:WindowsAppSDKSelfContained=true `
     -p:BrandName=$BrandName -p:Version=$Version `
-    -o $stage --nologo
+    -o $stage --nologo 2>&1 | Tee-Object -Variable publishLog
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
+
+# Trimming may remove code that is only reached through reflection. The Microsoft
+# WinRT projection assemblies have known warnings (reviewed and accepted, see PLAN.md);
+# any other trim warning, in particular one in this repository's code, fails the release.
+$knownTrimWarnings = "Assembly '(WinRT\.Runtime|Microsoft\.Windows\.SDK\.NET)' produced trim warnings"
+$trimWarnings = $publishLog | ForEach-Object { "$_" } |
+    Where-Object { $_ -match 'warning IL\d{4}' -and $_ -notmatch $knownTrimWarnings } | Sort-Object -Unique
+if ($trimWarnings) { throw "Unreviewed trim warnings:`n$($trimWarnings -join "`n")" }
 
 $exe = Join-Path $stage "$BrandName.exe"
 if (-not (Test-Path $exe)) { throw "expected $exe was not produced" }
@@ -91,9 +100,11 @@ Good to know
   - Your device identity key is stored, encrypted with Windows DPAPI, in
     %APPDATA%\Dindufiles\identity.key. Deleting it gives this PC a new identity.
 
+License: MIT (see LICENSE.txt).
 Third-party software: see THIRD-PARTY-LICENSES.txt.
 "@
 Set-Content -Path (Join-Path $stage 'README.txt') -Value $readme -Encoding utf8
+Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 
 $meta = cargo metadata --format-version 1 --manifest-path (Join-Path $repo 'Cargo.toml') --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }

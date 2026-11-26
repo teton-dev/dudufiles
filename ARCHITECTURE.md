@@ -87,6 +87,10 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
 - Both views stay alive and switch by visibility, so changing tabs never loses an active transfer.
 - **Branding:** the `BrandName` MSBuild property (default `Dindufiles`) sets the exe name, file version info and `AppInfo.DisplayName`. Public packages are built with `BrandName=Dudufiles`. Protocol and on-disk identifiers stay internal (PLAN naming rule).
 - **Release packaging:** self-contained publish (`SelfContained` + `WindowsAppSDKSelfContained`), so users install nothing. `EnableMsixTooling=true` is required, or publish omits the app's PRI resources and the exe crashes at startup.
+- **Package size:** the app references the Windows App SDK *component* packages (`Microsoft.WindowsAppSDK.WinUI`, plus `.Runtime` for framework-dependent builds only), not the metapackage, so the unused AI/ML, Widgets and DWriteCore payloads are not shipped. Self-contained publishes are IL-trimmed (`PublishTrimmed`). The interop's JSON uses source generation, and new code must stay trim-safe: no reflection-based serialization, and no `Type.GetType` or `Activator` on app types. Component versions must match the metapackage version they came from and are upgraded together.
+- **Microsoft Store build (MSIX):** `scripts/package-store.ps1` fills a copy of `Package.appxmanifest` with the Partner Center identity and builds an unsigned `.msixupload` (the Store signs it). .NET is bundled; the Windows App Runtime is a framework dependency (`Microsoft.WindowsAppRuntime.1.8`) that the Store installs. Only capability: `runFullTrust`. `AppxSymbolPackageEnabled=false` is required (the symbol step fails with this toolchain). Same code as the unpackaged build: no package-identity APIs are used.
+- **Packaged data location (unverified):** a full-trust MSIX app's writes to `%APPDATA%` are redirected to the package's private folder, so the Store build keeps its own `identity.key` (a different device ID from a zip install on the same PC), removed on uninstall. Not yet confirmed by installing the package.
+- Tile and icon assets come from `scripts/generate-icons.ps1` (placeholder artwork).
 - File and folder pickers are classic `Windows.Storage.Pickers` parented with `InitializeWithWindow` (required for unpackaged apps).
 - Why: native Fluent controls, light/dark/high-contrast, high-DPI, accessibility (UIA), and tray support via H.NotifyIcon. The .NET 10 SDK is already installed.
 - Rejected:
@@ -112,7 +116,7 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | clap | CLI |
 | tokio-util | `CancellationToken` for operation cancellation (already a transitive dependency of iroh; no new crate) |
 | serde_json (ffi only) | JSON events across the C ABI; C# reads them with System.Text.Json. Postcard would need a second decoder in C#. |
-| Microsoft.WindowsAppSDK 1.8 (C#) | WinUI 3 |
+| Microsoft.WindowsAppSDK.WinUI / .Runtime 1.8 (C#) | WinUI 3; component packages instead of the metapackage, to avoid shipping AI/ML runtimes |
 | xunit, Microsoft.NET.Test.Sdk (C#, test only) | interop tests |
 | tempfile (dev) | tests |
 

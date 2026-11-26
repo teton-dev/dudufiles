@@ -48,13 +48,21 @@ public sealed record DinduEvent
 }
 
 /// <summary>
+/// Source-generated (reflection-free) JSON for the FFI boundary, so the app can be
+/// published trimmed. The core emits snake_case field names.
+/// </summary>
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
+[JsonSerializable(typeof(DinduEvent))]
+[JsonSerializable(typeof(string[]))]
+internal sealed partial class InteropJson : JsonSerializerContext;
+
+/// <summary>
 /// Managed wrapper over the native client. All methods are non-blocking and may be
 /// called from the UI thread, except <see cref="Dispose"/>, which cancels running
 /// operations and waits a few seconds for partial files to be cleaned up.
 /// </summary>
 public sealed class DinduClient : IDisposable
 {
-    private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private readonly ClientHandle _handle;
     private byte[] _eventBuf = new byte[4096];
 
@@ -79,14 +87,14 @@ public sealed class DinduClient : IDisposable
 
     public ulong StartSend(IEnumerable<string> paths, uint expiresMinutes)
     {
-        string json = JsonSerializer.Serialize(paths.ToArray());
+        string json = JsonSerializer.Serialize(paths.ToArray(), InteropJson.Default.StringArray);
         Check(Native.dindu_send_start(_handle, json, expiresMinutes, out ulong op), "start send");
         return op;
     }
 
     public ulong StartReceive(string ticket, string destDir, ConflictPolicy conflict, IEnumerable<string>? extraAddresses = null)
     {
-        string? extra = extraAddresses is null ? null : JsonSerializer.Serialize(extraAddresses.ToArray());
+        string? extra = extraAddresses is null ? null : JsonSerializer.Serialize(extraAddresses.ToArray(), InteropJson.Default.StringArray);
         Check(Native.dindu_receive_start(_handle, ticket.Trim(), destDir, (int)conflict, extra, out ulong op), "start receive");
         return op;
     }
@@ -120,7 +128,7 @@ public sealed class DinduClient : IDisposable
                 continue;
             }
             Check(rc, "poll event");
-            ev = JsonSerializer.Deserialize<DinduEvent>(_eventBuf.AsSpan(0, (int)len), Json)
+            ev = JsonSerializer.Deserialize(_eventBuf.AsSpan(0, (int)len), InteropJson.Default.DinduEvent)
                  ?? throw new DinduException("empty event", Native.Internal);
             return true;
         }

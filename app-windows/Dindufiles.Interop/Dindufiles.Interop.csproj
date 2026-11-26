@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The app is published trimmed; this turns on the trim analyzers here. -->
+    <IsTrimmable>true</IsTrimmable>
     <Platforms>x64</Platforms>
     <RootNamespace>Dindufiles.Interop</RootNamespace>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))</RepoRoot>

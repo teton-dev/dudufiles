@@ -42,7 +42,7 @@ Unbuilt parts are marked **(planned)**.
 
 ## 4. Key lifecycle
 - **Generation:** on first run, `SecretKey::generate()` from the OS CSPRNG.
-- **Storage:** `%APPDATA%\Dindufiles\identity.key`, the 32-byte secret wrapped by DPAPI `CryptProtectData`. Scope is the current user. App-specific entropy is used, and `CRYPTPROTECT_UI_FORBIDDEN` is set. Other users and offline disk theft (without the user's credentials) cannot unwrap it.
+- **Storage:** `%APPDATA%\Dindufiles\identity.key`, the 32-byte secret wrapped by DPAPI `CryptProtectData`. Scope is the current user. App-specific entropy is used, and `CRYPTPROTECT_UI_FORBIDDEN` is set. Other users and offline disk theft (without the user's credentials) cannot unwrap it. In the Microsoft Store (MSIX) build, Windows redirects this path into the package's private AppData folder (expected behaviour, not yet verified by an install); DPAPI protection is unchanged.
 - **Use:** held in memory by the endpoint. Never logged, never sent.
 - **Rotation:** delete the file and a new identity is generated. Trusted peers must re-pair. **(planned:** UI action and signed key-rollover notice**)**
 - **Ephemeral session keys:** per QUIC connection, discarded on close.
