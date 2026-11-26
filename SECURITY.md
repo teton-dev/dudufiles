@@ -1,0 +1,112 @@
+# Dindufiles Security
+
+This document covers what the code does today (M1) and what is designed but not yet built.
+Unbuilt parts are marked **(planned)**.
+
+## 1. Threat model
+
+### Assets
+- File contents, file names, directory structure, and sizes.
+- The device identity private key (Ed25519).
+- Invitation secrets and trusted-device lists.
+- The receiving machine's filesystem integrity.
+
+### Adversaries
+| Adversary | Capability | Goal |
+|---|---|---|
+| Network attacker (on-path) | Read, modify, drop or inject packets | Read data, impersonate a peer, tamper |
+| Malicious peer | Any protocol message, any manifest | Write outside the download folder, overwrite files, exhaust resources, read unshared files |
+| Compromised signaling/rendezvous server **(planned)** | Sees and alters signaling messages | Impersonate a trusted peer, MITM pairing |
+| Compromised relay **(planned)** | Sees and alters relayed packets | Read data, tamper |
+| Ticket thief | Obtains an invitation ticket | Download the offered files |
+| Local unprivileged attacker | Can create files and junctions on the receiver | Redirect writes |
+
+### Out of scope
+- A fully compromised local OS or admin account.
+- Malware already running as the user.
+- Traffic analysis: volume and timing are visible.
+- Anonymity: peers see each other's IP addresses.
+
+## 2. Trust boundaries
+1. **Network, then the QUIC/TLS endpoint.** Everything on the wire is TLS 1.3 protected.
+2. **Authenticated peer, then the protocol decoder.** Every message is length-capped and decoded with postcard into fixed types. Bad input fails closed.
+3. **Manifest, then the filesystem.** Every path goes through `sanitize` before any filesystem call. Only manifest indices are ever requested or served.
+4. **Core, then UI (planned).** The UI sees only events and sanitized data.
+
+## 3. Cryptographic architecture
+- **Transport:** QUIC with TLS 1.3, via iroh 1.5 and its `noq` QUIC with rustls, using the `ring` provider. AEAD is AES-128/256-GCM or ChaCha20-Poly1305 (negotiated; AES-NI accelerated). Key exchange is ephemeral ECDHE (X25519), giving **forward secrecy**. QUIC packet numbers and the AEAD give **replay protection** within a connection.
+- **Peer identity:** an Ed25519 keypair per device. TLS uses raw public keys (RFC 7250 style), so a successful handshake proves possession of the private key matching the Endpoint ID the dialer asked for. No CA is involved.
+- **Integrity:** TLS AEAD protects data in transit. In addition, every chunk carries a BLAKE3 digest computed by the sender while reading, which the receiver checks before writing.
+- **Randomness:** OS CSPRNG (`rand::rngs::OsRng`, BCryptGenRandom on Windows).
+- **No custom primitives.** No second encryption layer.
+
+## 4. Key lifecycle
+- **Generation:** on first run, `SecretKey::generate()` from the OS CSPRNG.
+- **Storage:** `%APPDATA%\Dindufiles\identity.key`, the 32-byte secret wrapped by DPAPI `CryptProtectData`. Scope is the current user. App-specific entropy is used, and `CRYPTPROTECT_UI_FORBIDDEN` is set. Other users and offline disk theft (without the user's credentials) cannot unwrap it.
+- **Use:** held in memory by the endpoint. Never logged, never sent.
+- **Rotation:** delete the file and a new identity is generated. Trusted peers must re-pair. **(planned:** UI action and signed key-rollover notice**)**
+- **Ephemeral session keys:** per QUIC connection, discarded on close.
+
+## 5. Pairing security
+### Invitation tickets (implemented)
+- Ticket = sender Endpoint ID + direct addresses + 128-bit random secret + expiry.
+- **Sender authenticity:** the receiver dials the Endpoint ID in the ticket, and TLS fails unless the peer holds that key. A MITM, or a compromised signaling or relay server, cannot impersonate the sender.
+- **Receiver authorization:** the receiver must present the secret over the encrypted channel. The comparison is constant-time.
+  - The sender aborts the invitation after 5 bad attempts.
+  - The ticket expires (default 1 h).
+  - It is **one-time**: the sender stops serving after one completed transfer unless the user asks otherwise.
+- **Ticket confidentiality:** anyone holding the ticket before it is used can claim the transfer. Share tickets over a channel you trust. The receiver still sees and approves the offer, and the sender sees the receiver's Endpoint ID.
+
+### Short pairing codes (planned, M2)
+A code like `7-tulip-orbit-canvas` holds about 40 bits. It is used only as a **PAKE** password (SPAKE2 or CPace from an audited crate) between the two clients, through the rendezvous server. The PAKE yields a key that authenticates the exchange of full Endpoint IDs.
+- An attacker, including the rendezvous server, gets **one online guess per code** and learns nothing offline.
+- Codes expire within minutes and are single-use.
+- The rendezvous server rate-limits code attempts per source.
+
+### Trusted devices (planned)
+Peers are remembered by Endpoint ID, so later connections are authenticated by TLS alone. Revocation removes the ID. A compromised signaling server can only cause denial of service, not impersonation.
+
+## 6. Relay security (planned, M5)
+- iroh relays forward already-encrypted QUIC packets. The relay sees source and destination Endpoint IDs, IP addresses, timing and volume, but **never plaintext or keys**.
+- Relay use is opt-in and shown in the UI. File data over a relay is a separate opt-in. With it off, data waits for a direct path or fails.
+- The self-hosted relay supports access tokens, per-client rate limits and no persistent storage.
+
+## 7. Metadata exposure
+| Party | Sees |
+|---|---|
+| Peer | Your IP addresses (all local candidate addresses are in the ticket), Endpoint ID, file names, sizes, mtimes of offered files |
+| Network operator | That you use QUIC/UDP, peer IPs, timing and volume. Not file names or contents |
+| Rendezvous **(planned)** | Endpoint IDs, IPs, pairing timing. No file metadata |
+| Relay **(planned)** | Endpoint IDs, IPs, timing, volume |
+| Local disk | identity.key (DPAPI), `.dindu-part` files, received files with Mark of the Web |
+
+There is no telemetry, analytics or advertising. Logs never contain keys, secrets, tickets or file contents. File names are logged only at `debug` level.
+
+**Dindufiles is not an anonymity tool.**
+
+## 8. Defences against a malicious peer (implemented)
+| Attack | Defence |
+|---|---|
+| Path traversal | Paths travel as component lists. Each component is rejected if empty, `.`, `..`, contains `\ / : * ? " < > \|` or a control character, has a trailing dot or space, is a reserved DOS name (`CON`, `NUL`, `COM1`… with any extension, including superscript digits), or is longer than 255 UTF-16 units. Depth ≤ 64. |
+| Drive letters and ADS | `:` is rejected in every component |
+| Case-insensitive collisions | Duplicate paths (case-folded) are rejected, as are file/dir prefix conflicts |
+| Symlink and junction redirection | Before writing, each created or existing directory under the destination is checked with `symlink_metadata`, and a reparse point aborts the transfer. Files are created with `create_new` |
+| Remote overwrite | Files are never opened with truncate. A file is `fsync`ed and only then renamed into place, so a finalized name never refers to unverified or unflushed data. A chunk that fails its BLAKE3 check aborts the transfer, and partial files are removed only after every writer has stopped. Finalize uses `MoveFileExW` **without** `MOVEFILE_REPLACE_EXISTING`. The conflict policy is rename (default), skip or fail |
+| Unbounded allocation | Every frame has a length cap checked before allocation. The manifest is capped at 1M entries and 64 MiB. Chunk size is between 64 KiB and 16 MiB. Data streams are capped at 16 per connection through QUIC stream credit, and each stream has a fixed buffer pool, so memory does not grow with file size or peer behaviour |
+| Integer overflow | All size, offset and chunk arithmetic uses checked operations, and total size is checked with `checked_add` |
+| Unauthorized file requests | The sender serves only `(manifest index, chunk)` pairs within range. No path from the peer is ever opened |
+| Malformed messages | postcard decoding into strict types. Unknown variants mean an error and the connection closes |
+| Executing received files | Never. Mark of the Web (`Zone.Identifier`, ZoneId=3) is applied before the file becomes visible |
+| Unsafe archive extraction | Not applicable. Dindufiles never extracts archives |
+
+## 9. Known limitations
+- TOCTOU between the reparse-point check and file creation if a *local* attacker can modify the destination tree. A fix with handle-relative creation is planned (M6).
+- No fuzzing yet (planned).
+- The ticket exposes all local interface addresses to the recipient.
+- Sender-side symlinks and junctions are skipped, not followed.
+- Running as administrator is not required and not recommended.
+
+## 10. Reporting vulnerabilities
+Please report privately to the maintainers. Do not open a public issue. Until a dedicated
+address exists, contact the repository owner directly. We aim to acknowledge within
+7 days and to ship fixes for critical issues as quickly as practical.

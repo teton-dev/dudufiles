@@ -1,0 +1,19 @@
+[package]
+name = "dindu"
+description = "Dindufiles command-line client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "dindu"
+path = "src/main.rs"
+
+[dependencies]
+dindu-core = { path = "../dindu-core" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+rand.workspace = true

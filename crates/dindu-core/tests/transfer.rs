@@ -1,0 +1,609 @@
+//! In-process integration tests: two real iroh endpoints over loopback UDP.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use dindu_core::{
+    Endpoint, EndpointAddr, Progress, SecretKey,
+    fsutil::ConflictPolicy,
+    manifest::{self, Entry, EntryKind, Manifest},
+    net::{self, NetConfig},
+    proto::{self, ClientMsg, ServerMsg},
+    recv::{self, ReceiveOptions},
+    send::{self, SendOptions, SendOutcome},
+    ticket::Ticket,
+};
+
+async fn endpoint() -> Endpoint {
+    net::bind(SecretKey::generate(), &NetConfig::default())
+        .await
+        .unwrap()
+}
+
+fn loopback_addr(ep: &Endpoint) -> EndpointAddr {
+    let port = ep
+        .bound_sockets()
+        .into_iter()
+        .find(|s| s.is_ipv4())
+        .expect("ipv4 socket")
+        .port();
+    EndpointAddr::new(ep.id()).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn write_pattern(path: &Path, len: u64, seed: u8) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut x = seed as u64 | 1;
+    let mut left = len;
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let n = left.min(buf.len() as u64) as usize;
+        f.write_all(&buf[..n]).unwrap();
+        left -= n as u64;
+    }
+}
+
+fn hash_file(p: &Path) -> blake3::Hash {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(std::fs::File::open(p).unwrap()).unwrap();
+    h.finalize()
+}
+
+fn has_motw(p: &Path) -> bool {
+    let mut s = p.as_os_str().to_owned();
+    s.push(":Zone.Identifier");
+    std::fs::read_to_string(PathBuf::from(s))
+        .map(|c| c.contains("ZoneId=3"))
+        .unwrap_or(false)
+}
+
+fn no_part_files(dir: &Path) -> bool {
+    fn walk(d: &Path) -> bool {
+        std::fs::read_dir(d).unwrap().all(|e| {
+            let e = e.unwrap();
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p)
+            } else {
+                !p.to_string_lossy().ends_with(".dindu-part")
+            }
+        })
+    }
+    walk(dir)
+}
+
+struct Pair {
+    sender: Endpoint,
+    receiver: Endpoint,
+    ticket: Ticket,
+}
+
+async fn pair(ttl: Duration) -> Pair {
+    let sender = endpoint().await;
+    let receiver = endpoint().await;
+    let ticket = Ticket::new(loopback_addr(&sender), ttl);
+    Pair {
+        sender,
+        receiver,
+        ticket,
+    }
+}
+
+async fn run(
+    p: &Pair,
+    share: Vec<PathBuf>,
+    chunk: u32,
+    opts: ReceiveOptions,
+    approve: bool,
+) -> (
+    anyhow::Result<SendOutcome>,
+    anyhow::Result<recv::ReceiveReport>,
+) {
+    let lm = Arc::new(manifest::build(&share, chunk).unwrap());
+    let s = send::serve_once(
+        &p.sender,
+        lm,
+        &p.ticket,
+        SendOptions::default(),
+        Arc::new(Progress::default()),
+        None,
+    );
+    let r = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        opts,
+        Arc::new(Progress::default()),
+        async move |_| approve,
+    );
+    let (s, r) = tokio::join!(tokio::time::timeout(Duration::from_secs(60), s), r);
+    (s.expect("sender timed out"), r)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_transfer_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src").join("Photos 📷");
+    std::fs::create_dir_all(src.join("nested").join("deeper")).unwrap();
+    std::fs::create_dir_all(src.join("empty dir")).unwrap();
+    write_pattern(&src.join("big.bin"), 3 * 1024 * 1024 + 12345, 1); // multi-chunk, odd tail
+    write_pattern(&src.join("nested").join("日本語.txt"), 70_000, 2);
+    write_pattern(
+        &src.join("nested").join("deeper").join("exact.bin"),
+        64 * 1024 * 4,
+        3,
+    );
+    std::fs::write(src.join("zero.txt"), b"").unwrap();
+    let solo = tmp.path().join("src").join("solo.dat");
+    write_pattern(&solo, 1, 4);
+
+    let dest = tmp.path().join("dest");
+    let p = pair(Duration::from_secs(60)).await;
+    let mut opts = ReceiveOptions::new(&dest);
+    opts.batch_chunks = 3;
+    opts.streams = 3;
+    let (s, r) = run(&p, vec![src.clone(), solo.clone()], 64 * 1024, opts, true).await;
+    assert!(matches!(s.unwrap(), SendOutcome::Completed { .. }));
+    let report = r.unwrap();
+    assert!(report.accepted);
+    assert_eq!(report.sender, p.sender.id());
+    assert_eq!(report.files_written.len(), 5);
+
+    let out = dest.join("Photos 📷");
+    for rel in [
+        "big.bin",
+        "nested/日本語.txt",
+        "nested/deeper/exact.bin",
+        "zero.txt",
+    ] {
+        let a = src.join(rel);
+        let b = out.join(rel);
+        assert_eq!(hash_file(&a), hash_file(&b), "{rel}");
+        assert!(has_motw(&b), "MOTW missing on {rel}");
+        // mtime preserved (ms precision)
+        let ma = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let mb = std::fs::metadata(&b).unwrap().modified().unwrap();
+        let diff = if ma > mb {
+            ma.duration_since(mb)
+        } else {
+            mb.duration_since(ma)
+        }
+        .unwrap();
+        assert!(
+            diff < Duration::from_millis(2),
+            "{rel} mtime differs by {diff:?}"
+        );
+    }
+    assert_eq!(hash_file(&solo), hash_file(&dest.join("solo.dat")));
+    assert!(out.join("empty dir").is_dir());
+    assert!(no_part_files(&dest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_overwrites_existing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("report.txt");
+    std::fs::write(&src, b"new contents").unwrap();
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("report.txt"), b"precious").unwrap();
+
+    // Rename (default)
+    let p = pair(Duration::from_secs(60)).await;
+    let (s, r) = run(
+        &p,
+        vec![src.clone()],
+        manifest::DEFAULT_CHUNK_SIZE,
+        ReceiveOptions::new(&dest),
+        true,
+    )
+    .await;
+    s.unwrap();
+    r.unwrap();
+    assert_eq!(std::fs::read(dest.join("report.txt")).unwrap(), b"precious");
+    assert_eq!(
+        std::fs::read(dest.join("report (1).txt")).unwrap(),
+        b"new contents"
+    );
+
+    // Skip
+    let p = pair(Duration::from_secs(60)).await;
+    let mut o = ReceiveOptions::new(&dest);
+    o.conflict = ConflictPolicy::Skip;
+    let (s, r) = run(&p, vec![src.clone()], manifest::DEFAULT_CHUNK_SIZE, o, true).await;
+    s.unwrap();
+    let rep = r.unwrap();
+    assert_eq!(rep.skipped.len(), 1);
+    assert!(!dest.join("report (2).txt").exists());
+
+    // Fail
+    let p = pair(Duration::from_secs(60)).await;
+    let mut o = ReceiveOptions::new(&dest);
+    o.conflict = ConflictPolicy::Fail;
+    let lm = Arc::new(
+        manifest::build(std::slice::from_ref(&src), manifest::DEFAULT_CHUNK_SIZE).unwrap(),
+    );
+    let sender = p.sender.clone();
+    let ticket = p.ticket.clone();
+    let st = tokio::spawn(async move {
+        send::serve_once(
+            &sender,
+            lm,
+            &ticket,
+            SendOptions::default(),
+            Arc::new(Progress::default()),
+            None,
+        )
+        .await
+    });
+    let r = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        o,
+        Arc::new(Progress::default()),
+        async |_| true,
+    )
+    .await;
+    assert!(r.is_err());
+    st.abort();
+    assert_eq!(std::fs::read(dest.join("report.txt")).unwrap(), b"precious");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decline_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 1000, 9);
+    let dest = tmp.path().join("dest");
+    let p = pair(Duration::from_secs(60)).await;
+    let (s, r) = run(
+        &p,
+        vec![src],
+        manifest::DEFAULT_CHUNK_SIZE,
+        ReceiveOptions::new(&dest),
+        false,
+    )
+    .await;
+    assert!(matches!(s.unwrap(), SendOutcome::Declined { .. }));
+    assert!(!r.unwrap().accepted);
+    assert!(!dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_secret_rejected_and_revoked_after_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 1000, 9);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(&[src], manifest::DEFAULT_CHUNK_SIZE).unwrap());
+    let sender = p.sender.clone();
+    let ticket = p.ticket.clone();
+    let st = tokio::spawn(async move {
+        send::serve_once(
+            &sender,
+            lm,
+            &ticket,
+            SendOptions {
+                max_bad_attempts: 3,
+            },
+            Arc::new(Progress::default()),
+            None,
+        )
+        .await
+    });
+    let mut forged = p.ticket.clone();
+    forged.secret[0] ^= 0xff;
+    for _ in 0..3 {
+        let dest = tmp.path().join("dest");
+        let r = recv::receive(
+            &p.receiver,
+            &forged,
+            ReceiveOptions::new(&dest),
+            Arc::new(Progress::default()),
+            async |_| true,
+        )
+        .await;
+        let err = format!("{:#}", r.unwrap_err());
+        assert!(
+            err.contains("BadSecret") || err.contains("closed") || err.contains("connect"),
+            "{err}"
+        );
+        assert!(!dest.exists());
+    }
+    let res = tokio::time::timeout(Duration::from_secs(10), st)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(format!("{:#}", res.unwrap_err()).contains("revoked"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_ticket_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 10, 9);
+    let lm = Arc::new(
+        manifest::build(std::slice::from_ref(&src), manifest::DEFAULT_CHUNK_SIZE).unwrap(),
+    );
+
+    // Already expired: the sender refuses to serve at all.
+    let mut p = pair(Duration::from_secs(60)).await;
+    p.ticket.expires_unix = 1;
+    let r = send::serve_once(
+        &p.sender,
+        lm.clone(),
+        &p.ticket,
+        SendOptions::default(),
+        Arc::new(Progress::default()),
+        None,
+    )
+    .await;
+    assert!(format!("{:#}", r.unwrap_err()).contains("expired"));
+
+    // Expires while waiting: the sender stops listening at the deadline.
+    let p = pair(Duration::from_secs(2)).await;
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        send::serve_once(
+            &p.sender,
+            lm,
+            &p.ticket,
+            SendOptions::default(),
+            Arc::new(Progress::default()),
+            None,
+        ),
+    )
+    .await
+    .expect("sender must stop listening when the invitation expires");
+    assert!(format!("{:#}", r.unwrap_err()).contains("expired"));
+    assert!(started.elapsed() <= Duration::from_secs(4));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_peer_identity_fails_tls() {
+    let p = pair(Duration::from_secs(60)).await;
+    // Same address, different claimed identity: TLS must fail (MITM protection).
+    let mut t = p.ticket.clone();
+    let real = loopback_addr(&p.sender);
+    t.addr = EndpointAddr::from_parts(SecretKey::generate().public(), real.addrs.clone());
+    let accept = {
+        let s = p.sender.clone();
+        tokio::spawn(async move {
+            if let Some(inc) = s.accept().await {
+                let _ = inc.accept().map(|c| async {
+                    let _ = c.await;
+                });
+            }
+        })
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(20),
+        recv::receive(
+            &p.receiver,
+            &t,
+            ReceiveOptions::new(tmp.path()),
+            Arc::new(Progress::default()),
+            async |_| true,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(r, Err(_) | Ok(Err(_))),
+        "connection with wrong identity must not succeed"
+    );
+    accept.abort();
+}
+
+/// A malicious sender that offers a hand-crafted manifest.
+async fn malicious_offer(
+    manifest: Manifest,
+) -> (anyhow::Result<recv::ReceiveReport>, tempfile::TempDir) {
+    let p = pair(Duration::from_secs(60)).await;
+    let sender = p.sender.clone();
+    let srv = tokio::spawn(async move {
+        let conn = sender
+            .accept()
+            .await
+            .unwrap()
+            .accept()
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut s, mut r) = conn.accept_bi().await.unwrap();
+        let _: ClientMsg = proto::expect_msg(&mut r, proto::MAX_CONTROL_MSG)
+            .await
+            .unwrap();
+        proto::write_msg(&mut s, &ServerMsg::Offer(manifest))
+            .await
+            .unwrap();
+        let _ = conn.closed().await;
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("inbox");
+    let r = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        ReceiveOptions::new(&dest),
+        Arc::new(Progress::default()),
+        async |_| true,
+    )
+    .await;
+    srv.abort();
+    (r, tmp)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malicious_manifests_rejected() {
+    let f = |path: &[&str]| Entry {
+        path: path.iter().map(|s| s.to_string()).collect(),
+        kind: EntryKind::File,
+        size: 5,
+        mtime_ms: None,
+    };
+    let cases = vec![
+        vec![f(&["..", "evil.txt"])],
+        vec![f(&["C:", "Windows", "evil.dll"])],
+        vec![f(&["ok.txt:hidden"])],
+        vec![f(&["CON"])],
+        vec![f(&["a"]), f(&["A"])],
+        vec![
+            Entry {
+                path: vec!["huge".into()],
+                kind: EntryKind::File,
+                size: u64::MAX,
+                mtime_ms: None,
+            },
+            f(&["b"]),
+        ],
+    ];
+    for entries in cases {
+        let (r, tmp) = malicious_offer(Manifest {
+            chunk_size: manifest::DEFAULT_CHUNK_SIZE,
+            entries,
+        })
+        .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("invalid manifest"));
+        assert!(!tmp.path().join("inbox").exists(), "nothing may be written");
+        assert!(!tmp.path().join("evil.txt").exists());
+    }
+}
+
+/// A sender whose chunk does not match its hash (or is otherwise tampered) must
+/// never produce a finalized file, and the partial file must be removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_chunk_is_never_finalized() {
+    use dindu_core::proto::{CHUNK_HEADER_LEN, ChunkHeader, ChunkRequest, ChunkStatus};
+    let p = pair(Duration::from_secs(60)).await;
+    let sender = p.sender.clone();
+    let srv = tokio::spawn(async move {
+        let conn = sender
+            .accept()
+            .await
+            .unwrap()
+            .accept()
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut cs, mut cr) = conn.accept_bi().await.unwrap();
+        let _: ClientMsg = proto::expect_msg(&mut cr, proto::MAX_CONTROL_MSG)
+            .await
+            .unwrap();
+        let entry = Entry {
+            path: vec!["victim.bin".into()],
+            kind: EntryKind::File,
+            size: 100,
+            mtime_ms: None,
+        };
+        proto::write_msg(
+            &mut cs,
+            &ServerMsg::Offer(Manifest {
+                chunk_size: manifest::DEFAULT_CHUNK_SIZE,
+                entries: vec![entry],
+            }),
+        )
+        .await
+        .unwrap();
+        let accept: ClientMsg = proto::expect_msg(&mut cr, proto::MAX_CONTROL_MSG)
+            .await
+            .unwrap();
+        assert_eq!(accept, ClientMsg::Accept);
+        // Workers that find the queue empty close their stream immediately;
+        // serve the first stream that actually carries a request.
+        let (mut ds, req) = loop {
+            let (ds, mut dr) = conn.accept_bi().await.unwrap();
+            if let Some(req) = proto::read_msg::<_, ChunkRequest>(&mut dr, proto::MAX_CONTROL_MSG)
+                .await
+                .unwrap()
+            {
+                break (ds, req);
+            }
+        };
+        let data = [0xAAu8; 100];
+        let mut hash = *blake3::hash(&data).as_bytes();
+        hash[0] ^= 1; // tamper
+        let hdr = ChunkHeader {
+            status: ChunkStatus::Ok,
+            file: req.file,
+            chunk: 0,
+            len: 100,
+            hash,
+        };
+        let enc: [u8; CHUNK_HEADER_LEN] = hdr.encode();
+        ds.write_all(&enc).await.unwrap();
+        ds.write_all(&data).await.unwrap();
+        let _ = conn.closed().await;
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("inbox");
+    let r = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        ReceiveOptions::new(&dest),
+        Arc::new(Progress::default()),
+        async |_| true,
+    )
+    .await;
+    srv.abort();
+    let err = format!("{:#}", r.unwrap_err());
+    assert!(err.contains("integrity"), "{err}");
+    assert!(
+        !dest.join("victim.bin").exists(),
+        "corrupt file must not be finalized"
+    );
+    assert!(no_part_files(&dest), "partial file must be cleaned up");
+}
+
+/// > 4 GiB file (sparse source). Slow: run with `cargo test -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn file_larger_than_4gib() {
+    let tmp = tempfile::tempdir_in(std::env::var("DINDU_TEST_DIR").unwrap_or_else(|_| ".".into()))
+        .unwrap();
+    let src = tmp.path().join("big.img");
+    let size = (4u64 << 30) + 4097;
+    {
+        let f = std::fs::File::create(&src).unwrap();
+        f.set_len(size).unwrap();
+        use std::os::windows::fs::FileExt;
+        f.seek_write(b"head", 0).unwrap();
+        f.seek_write(b"tail", size - 4).unwrap();
+        f.seek_write(b"past4g", 1u64 << 32).unwrap();
+    }
+    let dest = tmp.path().join("dest");
+    let p = pair(Duration::from_secs(600)).await;
+    let lm = Arc::new(
+        manifest::build(std::slice::from_ref(&src), manifest::DEFAULT_CHUNK_SIZE).unwrap(),
+    );
+    let s = send::serve_once(
+        &p.sender,
+        lm,
+        &p.ticket,
+        SendOptions::default(),
+        Arc::new(Progress::default()),
+        None,
+    );
+    let r = recv::receive(
+        &p.receiver,
+        &p.ticket,
+        ReceiveOptions::new(&dest),
+        Arc::new(Progress::default()),
+        async |_| true,
+    );
+    let (s, r) = tokio::join!(s, r);
+    s.unwrap();
+    r.unwrap();
+    let out = dest.join("big.img");
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), size);
+    assert_eq!(hash_file(&src), hash_file(&out));
+}
