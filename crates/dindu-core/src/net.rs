@@ -9,7 +9,8 @@
 //!   hole punching, after which traffic moves to a direct path. Relays only see
 //!   encrypted QUIC packets, both peers' IP addresses and endpoint IDs.
 //!   No address-lookup service is used: nothing is published under our ID;
-//!   the ticket carries the relay URL itself.
+//!   the ticket carries the relay URL itself. (LAN discovery, `discovery.rs`,
+//!   is a separate opt-in that never leaves the local network.)
 
 use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},

@@ -14,10 +14,13 @@ public sealed record OperationObserver(Action<DinduEvent> OnEvent, Action<Transf
 public sealed class TransferHub : IDisposable
 {
     private static readonly TimeSpan PumpInterval = TimeSpan.FromMilliseconds(100);
+    private const int PumpsPerPeerRefresh = 10;
     private readonly DinduClient _client;
     private readonly DispatcherQueueTimer _timer;
     private readonly Dictionary<ulong, OperationObserver> _observers = [];
     private bool _disposed;
+    private bool _discovering;
+    private int _pumps;
 
     private TransferHub(DinduClient client, DispatcherQueue dispatcher)
     {
@@ -32,7 +35,43 @@ public sealed class TransferHub : IDisposable
     public static TransferHub Create(DispatcherQueue dispatcher, bool useRelays) =>
         new(DinduClient.Create(useRelays: useRelays), dispatcher);
 
+    /// <summary>A nearby PC wants to send (an incoming event).</summary>
+    public event Action<DinduEvent>? IncomingRequest;
+
+    public event Action<string>? DiscoveryFailed;
+
+    /// <summary>Raised about once a second while discovery is on.</summary>
+    public event Action<NearbyPeer[]>? NearbyPeersChanged;
+
     public string DeviceId => _client.DeviceId;
+
+    /// <inheritdoc cref="DinduClient.StartDiscovery"/>
+    public void StartDiscovery(string name)
+    {
+        _client.StartDiscovery(name);
+        _discovering = true;
+    }
+
+    public void StopDiscovery()
+    {
+        _discovering = false;
+        _client.StopDiscovery();
+        NearbyPeersChanged?.Invoke([]);
+    }
+
+    public ulong StartSendToPeer(IEnumerable<string> paths, string peerId, OperationObserver observer)
+    {
+        ulong op = _client.StartSendToPeer(paths, peerId);
+        _observers[op] = observer;
+        return op;
+    }
+
+    public ulong StartReceivePush(ulong request, string destDir, ConflictPolicy conflict, OperationObserver observer)
+    {
+        ulong op = _client.StartReceivePush(request, destDir, conflict);
+        _observers[op] = observer;
+        return op;
+    }
 
     public bool HasActiveOperations => _observers.Count > 0;
 
@@ -64,7 +103,10 @@ public sealed class TransferHub : IDisposable
         // can arrive for an operation before its observer exists.
         while (_client.TryPollEvent(out var ev))
         {
-            if (!_observers.TryGetValue(ev!.Op, out var obs)) continue;
+            // Events that belong to the client, not to an operation.
+            if (ev!.Kind == "incoming") IncomingRequest?.Invoke(ev);
+            if (ev.Kind == "discovery_failed") DiscoveryFailed?.Invoke(ev.Error ?? "unknown error");
+            if (!_observers.TryGetValue(ev.Op, out var obs)) continue;
             if (ev.IsTerminal) _observers.Remove(ev.Op);
             obs.OnEvent(ev);
         }
@@ -72,6 +114,8 @@ public sealed class TransferHub : IDisposable
         {
             if (_client.TryGetProgress(op, out var p)) obs.OnProgress(p);
         }
+        if (_discovering && ++_pumps % PumpsPerPeerRefresh == 0)
+            NearbyPeersChanged?.Invoke(_client.NearbyPeers());
     }
 
     /// <summary>Cancels everything and waits (bounded) for partial files to be cleaned up.</summary>

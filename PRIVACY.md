@@ -1,6 +1,6 @@
 # Dudufiles Privacy Policy
 
-Effective date: 2026-11-25
+Effective date: 2026-12-11
 
 Dudufiles is a Windows app that sends files directly from one PC to another. This
 policy describes what the app does with your data. It applies to the app as
@@ -39,6 +39,20 @@ with TLS 1.3) between the two PCs, directly or through a relay that cannot read 
 IP address. With relays on, the invitation also contains your public IP address
 and the relay server's address.
 
+## Nearby PCs (optional, off by default)
+
+If you turn on "Nearby PCs", the app announces your PC on the local network every
+few seconds so that other PCs running it can list yours and send to it without an
+invitation code.
+
+- Anyone on that network can see your Windows PC name, your device ID and your
+  PC's local network address, and can ask to send you files. Nothing is saved
+  unless you accept. Because the device ID does not change, someone could
+  recognize your PC again on another network. Leave it off on public Wi-Fi.
+- The announcements stay on your local network. Nothing is sent to the developer
+  or to any server because of this option.
+- If relay servers are also on, the app connects to a relay when it starts.
+
 ## Relay servers
 
 Most home routers block incoming connections. So that PCs on different networks
@@ -52,8 +66,9 @@ direct path is possible, forwards the transfer.
 - What a relay cannot see: your files, file names or invitations. Everything is
   end-to-end encrypted between the two PCs, and a relay cannot pretend to be
   the other PC.
-- The app connects to a relay only once you start your first send or receive,
-  and stays connected until you close the app.
+- The app connects to a relay only once you start your first send or receive
+  (or at startup if "Nearby PCs" is on), and stays connected until you close
+  the app.
 - The app shows whether each transfer is direct or relayed.
 - To turn relays off, open the connection settings in the app and choose
   "Direct only". Then no third-party server is contacted, and only PCs that can

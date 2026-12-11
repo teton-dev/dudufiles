@@ -19,6 +19,9 @@ public sealed partial class TransferCard : UserControl
     private readonly ulong _op;
     private readonly bool _isSend;
     private readonly string? _dest;
+    /// <summary>The nearby PC on the other end, for transfers made without a code.</summary>
+    private string? _nearby;
+    private DinduEvent? _offer;
 
     private TransferCard(TransferHub hub, bool isSend, string? dest, Func<OperationObserver, ulong> start)
     {
@@ -33,6 +36,14 @@ public sealed partial class TransferCard : UserControl
 
     /// <summary>Raised when the user removes a finished card.</summary>
     public event EventHandler? Dismissed;
+
+    /// <summary>A nearby PC's offer is ready for the user to answer.</summary>
+    public event Action<TransferCard>? IncomingOffer;
+
+    /// <summary>The offer no longer needs an answer.</summary>
+    public event Action? OfferClosed;
+
+    public bool AwaitingDecision => _offer is not null;
 
     /// <exception cref="DinduException">The core refused to start.</exception>
     public static TransferCard StartSend(TransferHub hub, IReadOnlyList<string> paths, uint expiresMinutes)
@@ -53,6 +64,67 @@ public sealed partial class TransferCard : UserControl
         card.Progress.Begin("Connecting to the sender…");
         return card;
     }
+
+    /// <exception cref="DinduException">The core refused to start.</exception>
+    public static TransferCard StartSendToPeer(TransferHub hub, IReadOnlyList<string> paths, NearbyPeer peer)
+    {
+        var card = new TransferCard(hub, true, null, obs => hub.StartSendToPeer(paths, peer.Id, obs));
+        card._nearby = PeerLabel(peer.Name, peer.Id);
+        card.TitleText.Text = paths.Count == 1
+            ? $"Sending {System.IO.Path.GetFileName(paths[0].TrimEnd('\\'))} to {card._nearby}"
+            : $"Sending {paths.Count} items to {card._nearby}";
+        card.Progress.Begin($"Asking {card._nearby}…");
+        return card;
+    }
+
+    /// <param name="request">The incoming event.</param>
+    /// <exception cref="DinduException">The core refused to start.</exception>
+    public static TransferCard StartIncoming(TransferHub hub, DinduEvent request, string dest, ConflictPolicy conflict)
+    {
+        var card = new TransferCard(hub, false, dest,
+            obs => hub.StartReceivePush(request.Request ?? 0, dest, conflict, obs));
+        card._nearby = PeerLabel(request.Name ?? "", request.Peer ?? "");
+        card.TitleText.Text = $"Receiving from {card._nearby}";
+        card.Progress.Begin($"Connecting to {card._nearby}…");
+        return card;
+    }
+
+    /// <summary>The name is chosen by that PC, so it is always shown with its ID.</summary>
+    private static string PeerLabel(string name, string id) => $"{name} ({Format.ShortId(id)})";
+
+    /// <summary>The pop-up for an incoming offer. The card stays as the full view of it.</summary>
+    public ContentDialog CreateOfferDialog()
+    {
+        const int ListedEntries = 8;
+        var offer = _offer ?? throw new InvalidOperationException("no offer to show");
+        var text = new StackPanel { Spacing = 8 };
+        void Line(string line) => text.Children.Add(new TextBlock { Text = line, TextWrapping = TextWrapping.Wrap });
+
+        Line($"{_nearby} wants to send you {offer.Files} file(s), {Format.Bytes(offer.TotalBytes ?? 0)}.");
+        var entries = offer.Entries ?? [];
+        // Wrapped, never trimmed, so an extension cannot be pushed out of sight.
+        foreach (var entry in entries.Take(ListedEntries)) Line("• " + entry.Path + (entry.Dir ? "\\" : ""));
+        ulong unlisted = (offer.More ?? 0) + (ulong)Math.Max(0, entries.Length - ListedEntries);
+        if (unlisted > 0) Line($"…and {unlisted} more");
+        Line($"Will be saved to {_dest}");
+        Line("A device chooses its own name. Accept only if you expect files from this PC.");
+
+        return new ContentDialog
+        {
+            Title = "Incoming files",
+            Content = new ScrollViewer { Content = text, MaxHeight = 320 },
+            PrimaryButtonText = "Accept and save",
+            SecondaryButtonText = "Decline",
+            CloseButtonText = "Not now",
+            // A pop-up can appear while the user is typing: Enter must not accept.
+            DefaultButton = ContentDialogButton.Close,
+        };
+    }
+
+    /// <summary>What a receive that stopped early left on disk.</summary>
+    private string Aftermath => AwaitingDecision
+        ? "Nothing was saved."
+        : "Unfinished files were removed; files that had already completed were kept.";
 
     private void OnEvent(DinduEvent ev)
     {
@@ -85,8 +157,12 @@ public sealed partial class TransferCard : UserControl
                 Progress.Begin("Connection to the recipient was lost · the invitation is still valid, waiting…");
                 Progress.SetConnection("Waiting for the recipient");
                 break;
+            case "request_sent":
+                Progress.SetState($"Waiting for {_nearby} to accept…");
+                break;
             case "offer":
                 ShowOffer(ev);
+                if (_nearby is not null) IncomingOffer?.Invoke(this);
                 break;
             case "completed":
                 Finish(_isSend
@@ -100,13 +176,13 @@ public sealed partial class TransferCard : UserControl
                 break;
             case "cancelled":
                 Finish(_isSend
-                    ? "Cancelled. The invitation can no longer be used."
-                    : "Cancelled. Unfinished files were removed; files that had already completed were kept.", false);
+                    ? _nearby is null ? "Cancelled. The invitation can no longer be used." : "Cancelled."
+                    : $"Cancelled. {Aftermath}", false);
                 break;
             case "failed":
                 Finish(_isSend
                     ? "Transfer failed."
-                    : "Transfer failed. Unfinished files were removed; files that had already completed were kept.", false);
+                    : $"Transfer failed. {Aftermath}", false);
                 ErrorBar.Title = _isSend ? "Could not send" : "Could not receive";
                 ErrorBar.Message = ev.Error ?? "Unknown error";
                 ErrorBar.IsOpen = true;
@@ -117,7 +193,8 @@ public sealed partial class TransferCard : UserControl
     private void ShowOffer(DinduEvent ev)
     {
         string sender = Format.ShortId(ev.Sender ?? "");
-        TitleText.Text = $"Receiving from {sender}";
+        TitleText.Text = $"Receiving from {_nearby ?? sender}";
+        _offer = ev;
         OfferFrom.Text = $"From device {sender} · {ev.Path}";
         OfferSize.Text = $"{ev.Files} file(s), {Format.Bytes(ev.TotalBytes ?? 0)} total";
         OfferList.ItemsSource = (ev.Entries ?? [])
@@ -131,10 +208,18 @@ public sealed partial class TransferCard : UserControl
         Progress.SetConnection(ev.Path ?? "direct");
     }
 
-    private void Respond(bool accept)
+    public void Respond(bool accept)
     {
-        OfferPanel.Visibility = Visibility.Collapsed;
+        if (!AwaitingDecision) return;
+        CloseOffer();
         if (_hub.Respond(_op, accept) && accept) Progress.SetState("Receiving…");
+    }
+
+    private void CloseOffer()
+    {
+        _offer = null;
+        OfferPanel.Visibility = Visibility.Collapsed;
+        OfferClosed?.Invoke();
     }
 
     private void OnAccept(object sender, RoutedEventArgs e) => Respond(true);
@@ -145,7 +230,7 @@ public sealed partial class TransferCard : UserControl
 
     private void Finish(string state, bool success, ulong? bytes = null, ulong? files = null)
     {
-        OfferPanel.Visibility = Visibility.Collapsed;
+        CloseOffer();
         InvitationPanel.Visibility = Visibility.Collapsed; // a used or dead ticket must not be re-shared
         TicketBox.Text = "";
         Progress.Finish(state, success, bytes, files);

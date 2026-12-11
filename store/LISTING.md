@@ -23,6 +23,8 @@ stream directly between the two PCs at the speed of your network.
   too. We run no servers; public relay servers help PCs find each other and only
   ever see encrypted data (you can turn them off).
 - Encrypted: QUIC with TLS 1.3, and the receiver checks the sender's identity.
+- On the same network: turn on Nearby PCs (off by default) to pick the other PC
+  from a list instead of passing a code.
 - Safe receiving: nothing is written until you accept, existing files are never
   overwritten, unsafe file names are refused, and received files are marked as
   downloaded from the internet so Windows treats them carefully.
@@ -38,6 +40,7 @@ First Store release.
 
 ## Features (up to 20, each up to 200 characters)
 - Direct PC-to-PC file and folder transfers
+- Optional list of PCs on your network, to send without a code (off by default)
 - End-to-end encryption (QUIC, TLS 1.3) with peer identity verification
 - Review the offered files before anything is saved
 - Per-chunk integrity checks; incomplete files are never kept as finished
@@ -71,7 +74,9 @@ email address of your choice.
 
 ## Age rating questionnaire (expected answers)
 - User-generated content sharing: files are exchanged only between people who
-  share an invitation directly; there is no public content, chat, or browsing.
+  share an invitation directly or, with Nearby PCs on, whose PCs are on the same
+  local network and who accept each transfer; there is no public content, chat,
+  or browsing.
 - No violence, gambling, purchases, location or personal data collection.
 
 ## Restricted capability justification (runFullTrust)
@@ -80,7 +85,9 @@ Desktop Bridge. runFullTrust is required for packaged desktop apps of this type.
 app reads files the user picks to send, writes received files only to the folder the
 user chooses, and opens a UDP port only after the first send or receive. It accepts
 incoming connections only while an invitation is open, and only from holders of that
-invitation.
+invitation. If the user turns on Nearby PCs (off by default), it also sends and
+receives multicast announcements on the local network and accepts requests to send
+from local addresses; each needs the user's approval before anything is saved.
 
 ## Pricing and availability
 Free. All markets (or as you choose).

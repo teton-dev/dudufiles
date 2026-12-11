@@ -1,5 +1,6 @@
 using Dindufiles.App.Controls;
 using Dindufiles.App.Services;
+using Dindufiles.Interop;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -14,7 +15,11 @@ public sealed partial class MainWindow : Window
     private readonly TransferHub _hub;
     private readonly AppSettings _settings;
     private bool _closeConfirmed;
+    private bool _confirmingClose;
     private bool _loadingLimits;
+    /// <summary>WinUI throws if a second dialog is opened while one is showing.</summary>
+    private readonly SemaphoreSlim _dialogTurn = new(1, 1);
+    private ContentDialog? _offerDialog;
 
     public MainWindow(TransferHub hub, AppSettings settings)
     {
@@ -33,7 +38,12 @@ public sealed partial class MainWindow : Window
         UploadLimitBox.Value = ToMegabytes(_settings.UploadLimitBytesPerSecond);
         DownloadLimitBox.Value = ToMegabytes(_settings.DownloadLimitBytesPerSecond);
         RelaySwitch.IsOn = _settings.UseRelays;
+        NearbySwitch.IsOn = _settings.LanDiscovery;
         _loadingLimits = false;
+        _hub.NearbyPeersChanged += SendPage.SetNearbyPeers;
+        _hub.IncomingRequest += OnIncomingRequest;
+        _hub.DiscoveryFailed += ShowDiscoveryFailure;
+        ApplyDiscovery();
         AppWindow.Resize(new SizeInt32(900, 760));
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         AppWindow.Closing += OnClosing;
@@ -66,14 +76,105 @@ public sealed partial class MainWindow : Window
         _settings.UploadLimitBytesPerSecond = up;
         _settings.DownloadLimitBytesPerSecond = down;
         ApplyLimits();
+        // The limits still apply for this session; only remembering them can fail.
+        if (!TrySaveSettings()) LimitsText.Text += " (not saved)";
+    }
+
+    private bool TrySaveSettings()
+    {
         try
         {
             _settings.Save();
+            return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            // The limits still apply for this session; only remembering them failed.
-            LimitsText.Text += " (not saved)";
+            return false;
+        }
+    }
+
+    private void OnNearbyToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingLimits || NearbySwitch.IsOn == _settings.LanDiscovery) return;
+        _settings.LanDiscovery = NearbySwitch.IsOn;
+        NearbyNote.Visibility = Visibility.Collapsed;
+        ApplyDiscovery();
+        if (!TrySaveSettings()) ShowNearbyNote("Could not save this setting.");
+    }
+
+    private void ApplyDiscovery()
+    {
+        SendPage.SetNearbyVisible(_settings.LanDiscovery);
+        try
+        {
+            // The DNS host name keeps the PC name's case and length; the
+            // NetBIOS name (Environment.MachineName) is cut to 15 characters.
+            if (_settings.LanDiscovery) _hub.StartDiscovery(System.Net.Dns.GetHostName());
+            else _hub.StopDiscovery();
+        }
+        catch (Exception ex) when (ex is DinduException or System.Net.Sockets.SocketException)
+        {
+            ShowDiscoveryFailure(ex.Message);
+        }
+    }
+
+    private void ShowDiscoveryFailure(string error)
+    {
+        string note = $"Nearby PCs is not working: {error}";
+        ShowNearbyNote(note);
+        SendPage.SetNearbyFailure(note);
+    }
+
+    private void ShowNearbyNote(string note)
+    {
+        NearbyNote.Text = note;
+        NearbyNote.Visibility = Visibility.Visible;
+    }
+
+    private void OnIncomingRequest(DinduEvent request)
+    {
+        TransferCard card;
+        try
+        {
+            card = TransferCard.StartIncoming(_hub, request, ReceivePage.Destination, ReceivePage.Conflict);
+        }
+        catch (DinduException)
+        {
+            // Discovery was just turned off, or too many transfers are running.
+            return;
+        }
+        // Listed only once there is an offer: any device on the network can send a
+        // request, and one that comes to nothing must leave nothing behind.
+        card.IncomingOffer += offered =>
+        {
+            ShowTransfer(offered);
+            ShowIncomingOffer(offered);
+        };
+    }
+
+    private async void ShowIncomingOffer(TransferCard card)
+    {
+        WindowsShell.DemandAttention(this);
+        await _dialogTurn.WaitAsync();
+        try
+        {
+            // Answered on the card, or ended, while another dialog was showing; or
+            // the window is closing, whose confirmation must not wait behind offers.
+            if (!card.AwaitingDecision || _confirmingClose || _closeConfirmed) return;
+            var dialog = card.CreateOfferDialog();
+            dialog.XamlRoot = Root.XamlRoot;
+            void Close() => dialog.Hide();
+            card.OfferClosed += Close;
+            _offerDialog = dialog;
+            var answer = await dialog.ShowAsync();
+            card.OfferClosed -= Close;
+            _offerDialog = null;
+            if (answer == ContentDialogResult.Primary) card.Respond(true);
+            else if (answer == ContentDialogResult.Secondary) card.Respond(false);
+        }
+        finally
+        {
+            _dialogTurn.Release();
         }
     }
 
@@ -83,14 +184,7 @@ public sealed partial class MainWindow : Window
         _settings.UseRelays = RelaySwitch.IsOn;
         // The endpoint is bound once per run; the choice applies after a restart.
         RelayRestartNote.Visibility = Visibility.Visible;
-        try
-        {
-            _settings.Save();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            RelayRestartNote.Text = "Could not save this setting.";
-        }
+        if (!TrySaveSettings()) RelayRestartNote.Text = "Could not save this setting.";
     }
 
     private void ApplyLimits()
@@ -120,6 +214,8 @@ public sealed partial class MainWindow : Window
     {
         if (_closeConfirmed || !_hub.HasActiveOperations) return;
         args.Cancel = true;
+        if (_confirmingClose) return;
+        _confirmingClose = true;
         var dialog = new ContentDialog
         {
             XamlRoot = Root.XamlRoot,
@@ -129,7 +225,19 @@ public sealed partial class MainWindow : Window
             CloseButtonText = "Keep open",
             DefaultButton = ContentDialogButton.Close,
         };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        _offerDialog?.Hide();
+        await _dialogTurn.WaitAsync();
+        ContentDialogResult answer;
+        try
+        {
+            answer = await dialog.ShowAsync();
+        }
+        finally
+        {
+            _dialogTurn.Release();
+            _confirmingClose = false;
+        }
+        if (answer == ContentDialogResult.Primary)
         {
             _closeConfirmed = true;
             AppWindow.Hide(); // hub disposal waits briefly for cleanup; don't look frozen

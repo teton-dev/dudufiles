@@ -6,7 +6,7 @@ namespace Dindufiles.Interop;
 internal static partial class Native
 {
     private const string Lib = "dindu_ffi";
-    public const uint ExpectedAbiVersion = 3;
+    public const uint ExpectedAbiVersion = 4;
 
     public const int Ok = 0;
     public const int NoEvent = 1;
@@ -58,6 +58,21 @@ internal static partial class Native
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     public static partial int dindu_receive_start(ClientHandle client, string ticket, string destDir, int conflict, string? extraAddrsJson, out ulong op);
+
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int dindu_discovery_start(ClientHandle client, string name);
+
+    [LibraryImport(Lib)]
+    public static partial int dindu_discovery_stop(ClientHandle client);
+
+    [LibraryImport(Lib)]
+    public static unsafe partial int dindu_discovery_peers(ClientHandle client, byte* buf, nuint cap, out nuint len);
+
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int dindu_send_to_peer(ClientHandle client, string pathsJson, string peerId, out ulong op);
+
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int dindu_receive_push(ClientHandle client, ulong request, string destDir, int conflict, out ulong op);
 }
 
 /// <summary>Owns the native client; freeing it cancels operations and waits (bounded) for cleanup.</summary>

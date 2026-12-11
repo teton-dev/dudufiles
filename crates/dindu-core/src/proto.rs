@@ -13,6 +13,12 @@ use crate::manifest::Manifest;
 pub const ALPN: &[u8] = b"dindufiles/xfer/1";
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A nearby PC asking this one to fetch an offer (LAN discovery only; offered
+/// by the endpoint only while discovery is on).
+pub const PUSH_ALPN: &[u8] = b"dindufiles/push/1";
+pub const PUSH_VERSION: u32 = 1;
+pub const MAX_PUSH_MSG: usize = 256;
+
 pub const MAX_CONTROL_MSG: usize = 64 * 1024;
 pub const MAX_MANIFEST_MSG: usize = 64 * 1024 * 1024;
 /// Maximum chunks in one request.
@@ -64,6 +70,23 @@ pub struct ChunkRequest {
     pub file: u32,
     pub first_chunk: u64,
     pub count: u32,
+}
+
+/// What the sender of a push asks the receiver to fetch. The receiver dials the
+/// connection's authenticated peer at the address it came from; nothing in this
+/// message says where to connect.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PushMsg {
+    pub version: u32,
+    pub name: String,
+    pub secret: [u8; SECRET_LEN],
+    pub expires_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PushReply {
+    Delivered,
+    Busy,
 }
 
 /// Status of a chunk in the response header.
@@ -155,8 +178,11 @@ pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(
     if len > max {
         return Err(ProtoError::TooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
+    // Grown as bytes arrive, so a large length prefix alone costs no memory.
+    let mut buf = Vec::new();
+    if r.take(len as u64).read_to_end(&mut buf).await? != len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(Some(postcard::from_bytes(&buf)?))
 }
 

@@ -22,6 +22,12 @@ public sealed class AppSettings
     /// </summary>
     public bool UseRelays { get; set; } = true;
 
+    /// <summary>
+    /// List other PCs on the local network and let them ask to send to this one. While on,
+    /// this PC announces its Windows name and device ID to the network.
+    /// </summary>
+    public bool LanDiscovery { get; set; }
+
     // Same base as the core's identity path (crates/dindu-core identity::default_path),
     // which reads %APPDATA%; GetFolderPath would ignore an overridden APPDATA.
     private static string FilePath => Path.Combine(

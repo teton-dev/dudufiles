@@ -44,6 +44,16 @@ const RESERVED: &[&str] = &[
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
+/// Longest device name accepted from the network, in bytes.
+pub const MAX_DEVICE_NAME: usize = 63;
+
+/// Checks a device name announced by another PC before it is shown to the user.
+pub fn is_device_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= MAX_DEVICE_NAME
+        && !name.chars().any(|c| c.is_control() || is_bidi_control(c))
+}
+
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,

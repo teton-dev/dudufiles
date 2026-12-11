@@ -26,6 +26,12 @@ public sealed partial class ReceiveView : UserControl
         _show = show;
     }
 
+    /// <summary>The chosen folder and conflict choice, also used for nearby PCs' offers.</summary>
+    public string Destination => _dest;
+
+    public ConflictPolicy Conflict =>
+        Enum.Parse<ConflictPolicy>((string)((ComboBoxItem)ConflictBox.SelectedItem).Tag);
+
     private void OnTicketChanged(object sender, TextChangedEventArgs e) =>
         ConnectButton.IsEnabled = TicketInput.Text.Trim().StartsWith("dindu1", StringComparison.OrdinalIgnoreCase);
 
@@ -41,13 +47,12 @@ public sealed partial class ReceiveView : UserControl
     private void OnConnect(object sender, RoutedEventArgs e)
     {
         if (_hub is null || _show is null) return;
-        var conflict = Enum.Parse<ConflictPolicy>((string)((ComboBoxItem)ConflictBox.SelectedItem).Tag);
         ErrorBar.IsOpen = false;
         try
         {
             // The card captures this destination; changing the folder later does
             // not affect transfers already started.
-            _show(TransferCard.StartReceive(_hub, TicketInput.Text, _dest, conflict));
+            _show(TransferCard.StartReceive(_hub, TicketInput.Text, _dest, Conflict));
         }
         catch (DinduException ex)
         {

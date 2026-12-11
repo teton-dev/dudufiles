@@ -20,9 +20,16 @@ public readonly record struct TransferProgress(ulong Bytes, ulong TotalBytes, ul
 public sealed record OfferEntry(string Path, bool Dir, ulong Size);
 
 /// <summary>
+/// Another PC announcing itself on the local network. It chose its own name, so only
+/// the ID tells two PCs apart.
+/// </summary>
+public sealed record NearbyPeer(string Id, string Name);
+
+/// <summary>
 /// One event from the core. <see cref="Kind"/> is one of: ticket, connected, path_changed,
-/// attempt_rejected, connection_lost, offer, completed, declined, cancelled, failed. Fields not
-/// used by a kind are null. Ticket events contain the invitation secret: never log them.
+/// attempt_rejected, connection_lost, offer, request_sent, completed, declined, cancelled,
+/// failed, or (with <see cref="Op"/> 0) incoming, discovery_failed. Fields not used by a kind
+/// are null. Ticket events contain the invitation secret: never log them.
 /// </summary>
 public sealed record DinduEvent
 {
@@ -44,6 +51,10 @@ public sealed record DinduEvent
     public string? Reason { get; init; }
     public string? Error { get; init; }
     public OfferEntry[]? Entries { get; init; }
+    /// <summary>Number of an incoming request, for <see cref="DinduClient.StartReceivePush"/>.</summary>
+    public ulong? Request { get; init; }
+    /// <summary>The name the PC behind an incoming request gave itself.</summary>
+    public string? Name { get; init; }
 
     [JsonIgnore]
     public bool IsTerminal => Kind is "completed" or "declined" or "cancelled" or "failed";
@@ -56,6 +67,7 @@ public sealed record DinduEvent
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(DinduEvent))]
 [JsonSerializable(typeof(string[]))]
+[JsonSerializable(typeof(NearbyPeer[]))]
 internal sealed partial class InteropJson : JsonSerializerContext;
 
 /// <summary>
@@ -67,6 +79,7 @@ public sealed class DinduClient : IDisposable
 {
     private readonly ClientHandle _handle;
     private byte[] _eventBuf = new byte[4096];
+    private byte[] _peerBuf = new byte[4096];
 
     private DinduClient(ClientHandle handle)
     {
@@ -102,6 +115,48 @@ public sealed class DinduClient : IDisposable
     {
         string? extra = extraAddresses is null ? null : JsonSerializer.Serialize(extraAddresses.ToArray(), InteropJson.Default.StringArray);
         Check(Native.dindu_receive_start(_handle, ticket.Trim(), destDir, (int)conflict, extra, out ulong op), "start receive");
+        return op;
+    }
+
+    /// <summary>
+    /// Turns LAN discovery on, announcing this PC as <paramref name="name"/> (at most 63 bytes).
+    /// A later failure arrives as a discovery_failed event.
+    /// </summary>
+    public void StartDiscovery(string name) => Check(Native.dindu_discovery_start(_handle, name), "start discovery");
+
+    public void StopDiscovery() => Check(Native.dindu_discovery_stop(_handle), "stop discovery");
+
+    /// <summary>The PCs heard from recently; empty while discovery is off.</summary>
+    public unsafe NearbyPeer[] NearbyPeers()
+    {
+        while (true)
+        {
+            int rc;
+            nuint len;
+            fixed (byte* p = _peerBuf)
+                rc = Native.dindu_discovery_peers(_handle, p, (nuint)_peerBuf.Length, out len);
+            if (rc == Native.BufferTooSmall)
+            {
+                _peerBuf = new byte[(int)len];
+                continue;
+            }
+            Check(rc, "list nearby PCs");
+            return JsonSerializer.Deserialize(_peerBuf.AsSpan(0, (int)len), InteropJson.Default.NearbyPeerArray) ?? [];
+        }
+    }
+
+    /// <exception cref="DinduException">Including when the PC is no longer listed.</exception>
+    public ulong StartSendToPeer(IEnumerable<string> paths, string peerId)
+    {
+        string json = JsonSerializer.Serialize(paths.ToArray(), InteropJson.Default.StringArray);
+        Check(Native.dindu_send_to_peer(_handle, json, peerId, out ulong op), "send to that PC");
+        return op;
+    }
+
+    /// <summary>Receives what an incoming event offered. Nothing is saved until accepted.</summary>
+    public ulong StartReceivePush(ulong request, string destDir, ConflictPolicy conflict)
+    {
+        Check(Native.dindu_receive_push(_handle, request, destDir, (int)conflict, out ulong op), "receive from that PC");
         return op;
     }
 

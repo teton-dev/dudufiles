@@ -30,6 +30,7 @@ Making it public falls under the naming rule above.
 
 2026-12-10: shorter invitation codes and a free-space check for downloads (§4.6), and a Codex
 review whose findings are open (§9.4).
+2026-12-11: optional LAN discovery, "Nearby PCs" (§4.7). **Not yet tried between two real PCs.**
 
 | Milestone | Status |
 |---|---|
@@ -159,9 +160,19 @@ Reported problem: a receiver in another part of the country could not connect, a
 - [x] A drive that fills up while receiving adds advice to the error. **U** (synthetic `ERROR_DISK_FULL`).
 - Not covered: other running transfers competing for the same space, and FAT32's 4 GiB per-file limit.
 
+### 4.7 Nearby PCs: LAN discovery and click to send (2026-12-11)
+Owner's choices: off by default; click a listed PC to send, which gets an accept/decline pop-up; PCs are shown by Windows name. Design in `ARCHITECTURE.md` §5b, risks in `SECURITY.md` §5.
+- [x] Signed multicast beacon, bounded peer list, push protocol, C ABI 4, C# interop, app toggle, list and pop-up. **U, I**, interop test, and **G** with two copies of the app on one PC (separate `APPDATA`): discover each other, decline, accept (file byte-identical), "Not now" then answer on the card, second request while one waits is refused with a reason, closing with an offer waiting asks first, turning it off removes the PC from the other list, a sender cancelling closes the pop-up, and the close confirmation is not held up by queued offers.
+- [x] Reviewed by a separate Opus agent (2026-12-11); its five defects are fixed: requests that never produce an offer left cards behind and could hold all incoming places indefinitely (now listed only on offer, 30 s / 15 min limits, buffers grow with data), a request could be acknowledged with no operation slot free, the NetBIOS name was announced instead of the PC name, and queued pop-ups delayed the close confirmation. The operation-slot fix is checked by reading only; the PC-name fix cannot be told apart on this PC (both names are the same).
+- Open: a hostile device that presents an offer and withdraws it, repeatedly, still leaves a failed card each time (a per-device cooldown would limit it).
+- Pushed downloads use the Receive tab's folder and conflict choice (default: Downloads, keep both).
+- **Not verified:** two real PCs; multicast on a real switch or Wi-Fi (some access points isolate clients); PCs with several adapters or a VPN; the Windows Firewall flow (prompts for the dev build and both test programs were left unanswered on this PC's Public network); the MSIX build.
+- Not done: IPv6 discovery, CLI support, remembering trusted PCs.
+
 ## 5. Known bugs and limitations
 - With relays on, connections across home routers rely on n0's public relays (third-party infrastructure, no SLA; they see IPs, endpoint IDs and traffic volume). Hole punching fails on some networks (e.g. symmetric NAT on both ends); the transfer then runs over the relay, which can be much slower. With "direct only", peers must be directly reachable. The Windows Firewall prompts on first `send`.
-- The relay connection is made at the first transfer and kept until the app closes.
+- The relay connection is made at the first transfer (at launch if Nearby PCs is on) and kept until the app closes.
+- Nearby PCs needs the app allowed through Windows Firewall on both PCs; if it is blocked, the list is simply empty (the app's hint says so). IPv4 only. A PC's name is whatever it announces.
 - No persistent resume. On an in-process failure or a cancel (CLI Ctrl-C, app Cancel or close), unfinished `.dindu-part` files are deleted and finalized files are kept. Only a **hard kill or crash** of the receiver leaves `.dindu-part` files, and a rerun then names its output `name (1)` (R-15, superseded by resume).
 - Unauthenticated peers can each hold one of 32 handshake slots for up to the 15 s hello timeout; beyond that, new connections are refused until slots free up (R-03, mitigated).
 - Five unknown-secret attempts revoke **all** invitations still waiting for a receiver (they cannot be attributed to one; running transfers continue); anyone who can reach the port can therefore cancel waiting invitations (DoS).
@@ -243,6 +254,9 @@ See `SECURITY.md`. Open items:
 | 2026-11-25 | `cargo audit` | 0 vulnerabilities; 11 warnings: `heapless 0.7.17` unsound ×9 and `atomic-polyfill` unmaintained, both via `postcard` (also used by iroh-relay); `chrono` unmaintained (transitive). See R-14. |
 | 2026-12-10 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` | clean; 66 passed (1 + 40 + 18 + 7), 3 ignored |
 | 2026-12-10 | Both real-relay tests (`--ignored`), `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | relay tests passed; build 0 warnings; 5 passed |
+| 2026-12-11 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` (LAN discovery, after review fixes) | clean; 77 passed (1 + 44 + 25 + 7), 3 ignored. `two_instances_discover_each_other` needs an active IPv4 adapter |
+| 2026-12-11 | Both real-relay tests (`--ignored relay`) | passed |
+| 2026-12-11 | `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | build 0 warnings; 6 passed (new: `SendToANearbyPc`) |
 
 ---
 

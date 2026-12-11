@@ -625,6 +625,7 @@ dependencies = [
  "postcard",
  "rand 0.9.5",
  "serde",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

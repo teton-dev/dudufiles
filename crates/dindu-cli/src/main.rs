@@ -303,6 +303,8 @@ async fn send_cmd(
                     eprintln!("{} declined the transfer", peer.fmt_short())
                 }
                 SendEvent::ConnectionFailed { error } => eprintln!("Connection failed: {error}"),
+                // Only nearby-PC sends report this; the CLI has none.
+                SendEvent::RequestDelivered => {}
             }
         }
     });

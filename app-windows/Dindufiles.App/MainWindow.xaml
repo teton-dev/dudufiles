@@ -35,6 +35,7 @@
                 </StackPanel>
                 <DropDownButton.Flyout>
                     <Flyout Placement="BottomEdgeAlignedRight">
+                        <ScrollViewer MaxHeight="560">
                         <StackPanel Spacing="12" Width="300">
                             <TextBlock Text="Connections" Style="{StaticResource BodyStrongTextBlockStyle}" />
                             <ToggleSwitch x:Name="RelaySwitch" Header="Connect across the internet"
@@ -44,6 +45,14 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                        Text="Uses public relay servers to get through home routers, and to carry the transfer if a direct path is impossible. Files stay end-to-end encrypted; relays see both IP addresses and device IDs, not your files." />
                             <TextBlock x:Name="RelayRestartNote" Text="Restart the app to apply." Visibility="Collapsed"
+                                       Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                            <ToggleSwitch x:Name="NearbySwitch" Header="Nearby PCs"
+                                          OnContent="Visible on this network" OffContent="Off"
+                                          Toggled="OnNearbyToggled" />
+                            <TextBlock Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       Text="Send to PCs on your network without an invitation code. While on, anyone on the network can see this PC's name and ID and ask to send you files; nothing is saved unless you accept. Leave it off on public Wi-Fi." />
+                            <TextBlock x:Name="NearbyNote" TextWrapping="Wrap" Visibility="Collapsed"
                                        Foreground="{ThemeResource SystemFillColorCautionBrush}" />
                             <TextBlock Text="Speed limits" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0" />
                             <NumberBox x:Name="UploadLimitBox" Header="Upload (MB/s, all sends together)"
@@ -58,6 +67,7 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                        Text="Leave empty or 0 for unlimited. Changes apply immediately, including to running transfers. The lowest limit is 0.016 MB/s." />
                         </StackPanel>
+                        </ScrollViewer>
                     </Flyout>
                 </DropDownButton.Flyout>
             </DropDownButton>

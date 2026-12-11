@@ -19,6 +19,7 @@ crates/
     fsutil.rs          receiver filesystem safety: reparse checks, safe dir creation, conflict
                        naming, Mark of the Web, no-replace rename, positional read/write
     send.rs            sender: invitation auth, offer, pipelined chunk serving
+    discovery.rs       LAN beacons, the list of nearby PCs, sending to one without a code
     recv.rs            receiver: approval, plan, pipelined verified writes, finalize/cleanup
   dindu-cli/           `dindu` binary: id / send / receive / bench
   dindu-ffi/           C ABI (cdylib + rlib) over dindu-core for the desktop app (§10)
@@ -54,7 +55,7 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
 - **Relays on (app default; CLI default, `--direct-only` to turn off):** the endpoint uses n0's public relay servers (`RelayMode::Default`). The home relay reports the endpoint's public address (included in the ticket), carries encrypted packets until a direct path exists, and coordinates NAT hole punching; iroh then moves the connection to a direct path when one works. If none does (e.g. symmetric NAT on both ends), the transfer continues over the relay.
 - **No address lookup:** the n0 preset's DNS/pkarr publishing is deliberately not used (it would publish our addresses under our endpoint ID). The ticket carries the relay URL instead, so the receiver needs nothing else.
 - **Relays off ("direct only"):** no third-party server is contacted. Only directly reachable addresses work (same LAN, a public IP, a forwarded port with `--port` / `--addr`).
-- **Lazy:** the endpoint (and so the relay connection) is only created when the first transfer starts. Creating an invitation waits up to 5 s for the relay; if it is unreachable, the invitation lists direct addresses only and says so.
+- **Lazy:** the endpoint (and so the relay connection) is only created when the first transfer starts, or at launch if Nearby PCs is on (§5b). Creating an invitation waits up to 5 s for the relay; if it is unreachable, the invitation lists direct addresses only and says so.
 - **Shown to the user:** the path kind (`direct (local network)`, `direct (internet)`, `relayed`) at connect time and whenever it changes (polled once a second; `path_changed` event).
 - **Not implemented (follow-up):** a "relay for connection setup only" mode that holds file data until a direct path exists (the earlier design's second switch). Today, with relays on, file data may flow over the relay when no direct path exists; the UI shows it.
 
@@ -82,9 +83,18 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
 - **Source modification**: the sender re-checks size and mtime around each read. A mismatch is reported as `SourceChanged`, which currently aborts the whole transfer (per-file failure is planned, PLAN R-02).
 
 ## 5a. Concurrency and speed limits
-- **Sender:** `send::Server` owns the endpoint's accept loop and a registry of open invitations. After a connection's `Hello`, the loop claims the invitation whose secret matches (under the registry lock, so one receiver at a time per invitation; others get `Busy`) and serves it on its own task. Handshakes run concurrently, capped at 32. With no invitation open, connections are refused. `serve_once` is `Server` + one `serve` call, so the CLI and the app run the same code.
+- **Sender:** `send::Server` owns the endpoint's accept loop and a registry of open invitations. After a connection's `Hello`, the loop claims the invitation whose secret matches (under the registry lock, so one receiver at a time per invitation; others get `Busy`) and serves it on its own task. Handshakes run concurrently, capped at 32. With no invitation open, connections are refused, except from local addresses while Nearby PCs is on (§5b). `serve_once` is `Server` + one `serve` call, so the CLI and the app run the same code.
 - **Receiver:** `receive` calls are independent; the app may run many (each its own connection).
 - **Speed limits:** `rate::RateLimiter` is a token bucket in bytes/s that allows debt: each caller takes budget for one slice (≤64 KiB) and waits out any debt. Sharing one limiter caps the combined rate of all transfers using it, fairly. The sender throttles its QUIC writes; the receiver throttles its reads, and QUIC flow control then slows the sender (up to one receive window, 32 MiB, may arrive faster at first). Every wait is raced against the connection closing, so cancel stays prompt. Minimum non-zero rate 16 KiB/s. Units are binary (1 MB/s in the app = 1 MiB/s).
+
+## 5b. Nearby PCs (LAN discovery, off by default)
+Lets one PC send to another on the same network without an invitation code.
+- **Beacon:** every 3 s each PC multicasts to `239.255.68.68:47816` (TTL 1), once per IPv4 adapter: magic, version, its QUIC port, device ID, Windows name, and an Ed25519 signature by that ID. A PC is listed until 10 s pass without one. Only beacons from local addresses are read. Bounds: 64 PCs, 4 addresses each, 200 packets/s.
+- **Why not mDNS:** `iroh-mdns-address-lookup` publishes endpoint addresses for dialing by ID; it was not built to carry a signed display name, and a 170-byte multicast packet covers the need with one small dependency (`socket2`, already in the tree).
+- **Push (ALPN `dindufiles/push/1`):** the sender opens an ordinary one-time invitation (15 min) and hands its secret to the chosen ID with `PushMsg{version, name, secret, expiry}`; the answer is `Delivered` or `Busy`. The ticket never leaves the two processes. The receiver then runs the normal pull protocol (§5) against the pushing peer, so approval, path checks and integrity are the same as with a code.
+- **Accept loop:** the push ALPN is offered only while discovery runs, and only to local source addresses.
+- A lost connection ends a pushed send, because the receiver holds no code to reconnect with. A pushed receive is bounded (30 s to present the offer, 15 min to answer) and is listed in the app only once the offer arrives.
+- Any receive now ends if the sender closes the connection while the user is still deciding.
 
 ## 6. Desktop UI (M4, first slice built)
 **WinUI 3 (Windows App SDK 1.8) in C# on .NET 10**, unpackaged (`WindowsPackageType=None`), calling `dindu-core` through a hand-written C ABI (`dindu-ffi`, §10).
@@ -117,6 +127,7 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | postcard + serde | compact, bounded binary encoding for control messages |
 | windows-sys | DPAPI, MoveFileExW (no-replace rename), file attributes |
 | data-encoding | base64url tickets |
+| socket2 | multicast socket options std lacks (address reuse, outgoing interface) for LAN discovery |
 | rand | CSPRNG secrets (OsRng-backed) |
 | thiserror / anyhow / tracing | errors and logging |
 | clap | CLI |
@@ -135,6 +146,7 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | FFI operation (`Op`) | per transfer | FFI `Client` op table | removed when its terminal event is emitted |
 | `Endpoint` (UDP sockets, TLS config) | process, per identity | caller; passed by reference to `serve_once` / `receive` | closed explicitly by caller (`endpoint.close()`) |
 | `send::Server` (accept loop) | process, per endpoint | FFI `Client` (lazy), or `serve_once` for one invitation | stopped on drop; aborts every connection task |
+| LAN discovery (socket, beacon timer, peer list) | while Nearby PCs is on | one FFI task | cancelled by `dindu_discovery_stop` or client free; ending it withdraws the push ALPN and clears the list |
 | Open invitation | per `Server::serve` call | the `serve` future (registry entry) | removed and its connection closed when the future ends or is dropped |
 | `RateLimiter` | per caller's choice: the FFI keeps one upload and one download limiter for all operations; the CLI one per transfer | caller (`Arc`) | rate changeable at any time; waits are cancel-safe and refund on drop |
 | `Connection` | session (one invitation use) | the server's connection task / `receive` | closed with an application code on every exit path |
@@ -147,12 +159,13 @@ Concurrency limits: at most `MAX_DATA_STREAMS` (16) data streams per connection,
 enforced by QUIC stream credit, so receiver memory is bounded by
 `16 × (PIPELINE_DEPTH + 1) × chunk_size` regardless of file size.
 
-## 10. FFI boundary (`dindu-ffi`, ABI version 2)
+## 10. FFI boundary (`dindu-ffi`, ABI version 4)
 - **Shape:** a poll-based C ABI with no callbacks. The UI calls `dindu_*_start` and gets an operation ID back immediately. It then polls `dindu_poll_event` (UTF-8 JSON) and `dindu_progress` (a `#[repr(C)]` struct of atomics), answers offers with `dindu_respond`, and stops operations with `dindu_cancel`. No export blocks on network or disk; `dindu_client_free` is the exception and waits, bounded.
 - **Exactly one terminal event per operation** (`completed`, `declined`, `cancelled` or `failed`). A supervisor task maps the result, including a panic, to that event. Tested in Rust and C#.
 - **Panic safety:** every export runs inside `catch_unwind`, and an unwind becomes `DINDU_INTERNAL`. Null pointers and invalid UTF-8 return `DINDU_INVALID_ARG`.
 - **Concurrent operations:** any mix of sends and receives can run at once, up to `MAX_ACTIVE_OPS` (16); beyond that `*_start` returns `DINDU_BUSY`. Sends share one `send::Server`, the endpoint's only accept loop, which routes each connection to its invitation by the secret in `Hello` (an endpoint must never have two accept loops, or they would take each other's connections).
 - **Speed limits:** `dindu_set_rate_limits(upload_bps, download_bps)` sets client-wide caps (0 = unlimited) shared by all sends and all receives, effective immediately for running transfers too. ABI 2 added this export and removed the one-invitation limit.
+- **Nearby PCs (ABI 4):** `dindu_discovery_start` / `_stop`, `dindu_discovery_peers` (JSON list, polled), `dindu_send_to_peer` and `dindu_receive_push`. A request from another PC is an `incoming` event with `op` 0; at most 4 may be open at once, one per PC.
 - **Cancellation:** sends are dropped through `select!`, which withdraws the invitation and closes its connection; this is safe because a sender writes nothing. Receives pass a `CancellationToken` into the core, so writers are stopped and drained and partial files removed before `cancelled` is emitted.
 - **Secrets:** `ticket` events carry the invitation secret. Events are never logged on either side.
 - **Event queue:** capped at 4096 non-terminal events. Terminal events are never dropped. Progress is polled, not evented, so the queue stays small.

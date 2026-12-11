@@ -10,6 +10,7 @@
 //! bounded, so memory use is `streams × (PIPELINE_DEPTH+1) × chunk_size`.
 
 use std::{
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,8 +20,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{
-    Endpoint, EndpointId,
-    endpoint::{Connection, Incoming, RecvStream, SendStream},
+    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -34,12 +35,13 @@ use crate::{
     PIPELINE_DEPTH, Progress,
     fsutil::read_exact_at,
     manifest::{EntryKind, LocalManifest, mtime_ms},
-    net::{PathKind, path_kind, watch_path},
+    net::{PathKind, is_local_ip, path_kind, watch_path},
     proto::{
-        self, ChunkHeader, ChunkRequest, ChunkStatus, ClientMsg, MAX_CONTROL_MSG,
-        MAX_REQUEST_CHUNKS, RejectReason, ServerMsg, codes,
+        self, ChunkHeader, ChunkRequest, ChunkStatus, ClientMsg, MAX_CONTROL_MSG, MAX_PUSH_MSG,
+        MAX_REQUEST_CHUNKS, PushMsg, PushReply, RejectReason, SECRET_LEN, ServerMsg, codes,
     },
     rate::{RateLimiter, SLICE_BYTES},
+    sanitize,
     ticket::Ticket,
 };
 
@@ -96,7 +98,36 @@ pub enum SendEvent {
     ConnectionFailed {
         error: String,
     },
+    /// A nearby PC took the request to fetch this offer (see [`crate::discovery`]).
+    RequestDelivered,
 }
+
+/// A request from a PC on the local network to fetch what it offers.
+#[derive(Clone)]
+pub struct PushRequest {
+    /// Authenticated by TLS: only the holder of this identity can have sent it.
+    pub from: EndpointId,
+    /// The local address the request came from.
+    pub addr: SocketAddr,
+    /// Chosen by the sender, so not proof of who it is.
+    pub name: String,
+    secret: [u8; SECRET_LEN],
+    expires_unix: u64,
+}
+
+impl PushRequest {
+    /// The invitation to receive with.
+    pub fn ticket(&self) -> Ticket {
+        Ticket {
+            addr: EndpointAddr::from_parts(self.from, [TransportAddr::Ip(self.addr)]),
+            secret: self.secret,
+            expires_unix: self.expires_unix,
+        }
+    }
+}
+
+/// Decides, without blocking, whether to take a push.
+pub type PushHandler = Arc<dyn Fn(PushRequest) -> PushReply + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
@@ -149,11 +180,13 @@ struct Inner {
     opts: ServerOptions,
     registry: Mutex<Registry>,
     pending: AtomicUsize,
+    push: Mutex<Option<PushHandler>>,
 }
 
 /// Serves any number of invitations on one endpoint. Dropping it stops the
 /// accept loop and closes every connection it was serving.
 pub struct Server {
+    endpoint: Endpoint,
     inner: Arc<Inner>,
     accept_loop: JoinHandle<()>,
 }
@@ -178,9 +211,29 @@ impl Server {
             opts,
             registry: Mutex::new(Registry::default()),
             pending: AtomicUsize::new(0),
+            push: Mutex::new(None),
         });
-        let accept_loop = tokio::spawn(accept_loop(endpoint, inner.clone()));
-        Self { inner, accept_loop }
+        let accept_loop = tokio::spawn(accept_loop(endpoint.clone(), inner.clone()));
+        Self {
+            endpoint,
+            inner,
+            accept_loop,
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Accepts pushes from the local network with `handler`, or stops accepting
+    /// them. Without a handler the endpoint does not even offer the protocol.
+    pub fn set_push_handler(&self, handler: Option<PushHandler>) {
+        let mut alpns = vec![proto::ALPN.to_vec()];
+        if handler.is_some() {
+            alpns.push(proto::PUSH_ALPN.to_vec());
+        }
+        *self.inner.push.lock().unwrap() = handler;
+        self.endpoint.set_alpns(alpns);
     }
 
     /// Serves `share` under `ticket` until one receiver completes or declines,
@@ -274,8 +327,12 @@ async fn accept_loop(endpoint: Endpoint, inner: Arc<Inner>) {
     while let Some(incoming) = endpoint.accept().await {
         while conns.try_join_next().is_some() {}
         let idle = inner.registry.lock().unwrap().open.is_empty();
-        // Nothing is offered: don't even complete a handshake.
-        if idle || inner.pending.load(Ordering::Acquire) >= inner.opts.max_pending_handshakes {
+        let may_push =
+            inner.push.lock().unwrap().is_some() && local_source(&incoming.remote_addr()).is_some();
+        // Nothing is offered and no push can come: don't even complete a handshake.
+        if (idle && !may_push)
+            || inner.pending.load(Ordering::Acquire) >= inner.opts.max_pending_handshakes
+        {
             debug!(idle, "refusing incoming connection");
             incoming.refuse();
             continue;
@@ -284,6 +341,42 @@ async fn accept_loop(endpoint: Endpoint, inner: Arc<Inner>) {
         conns.spawn(handle_incoming(incoming, inner.clone()));
     }
     debug!("endpoint closed; accept loop stopped");
+}
+
+/// The address of a connection that came directly from the local network.
+fn local_source(from: &IncomingAddr) -> Option<SocketAddr> {
+    match from {
+        IncomingAddr::Ip(a) if is_local_ip(a.ip().to_canonical()) => Some(*a),
+        _ => None,
+    }
+}
+
+/// Reads one push and answers it with the handler's decision.
+async fn receive_push(conn: Connection, from: Option<SocketAddr>, inner: &Inner) -> Result<()> {
+    let addr = from.context("push from outside the local network")?;
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let msg: PushMsg = proto::expect_msg(&mut recv, MAX_PUSH_MSG).await?;
+    if msg.version != proto::PUSH_VERSION {
+        bail!("unsupported push version {}", msg.version);
+    }
+    if !sanitize::is_device_name(&msg.name) {
+        bail!("push with an unacceptable device name");
+    }
+    let handler = inner.push.lock().unwrap().clone();
+    let handler = handler.context("push while not accepting pushes")?;
+    let reply = handler(PushRequest {
+        from: conn.remote_id(),
+        addr,
+        name: msg.name,
+        secret: msg.secret,
+        expires_unix: msg.expires_unix,
+    });
+    proto::write_msg(&mut send, &reply).await?;
+    let _ = send.finish();
+    // The pusher closes once it has the reply.
+    let _ = timeout(REJECT_LINGER, conn.closed()).await;
+    conn.close(codes::OK.into(), b"done");
+    Ok(())
 }
 
 /// Decrements the pending-handshake count once authentication has finished.
@@ -366,12 +459,23 @@ async fn handle_incoming(incoming: Incoming, inner: Arc<Inner>) {
 }
 
 /// Completes the handshake, reads `Hello` and claims the matching invitation.
-/// Returns `None` after rejecting the connection.
+/// Returns `None` after rejecting the connection, or after handling a push.
 async fn authenticate(
     incoming: Incoming,
     inner: &Inner,
 ) -> Result<Option<(Connection, SendStream, RecvStream, Arc<Invitation>)>> {
+    let from = local_source(&incoming.remote_addr());
     let conn = incoming.accept()?.await?;
+    if conn.alpn() == proto::PUSH_ALPN {
+        receive_push(conn, from, inner).await?;
+        return Ok(None);
+    }
+    // Pushes are on, or the invitation ended during the handshake: either way
+    // this is not a guess at any invitation.
+    if inner.registry.lock().unwrap().open.is_empty() {
+        conn.close(codes::REJECTED.into(), b"nothing offered");
+        return Ok(None);
+    }
     let (mut cs, mut cr) = conn.accept_bi().await?;
     let hello: ClientMsg = proto::expect_msg(&mut cr, MAX_CONTROL_MSG).await?;
     let ClientMsg::Hello { version, secret } = hello else {
@@ -659,4 +763,27 @@ fn produce(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both the accept loop and the push branch rely on this, including while an
+    /// open invitation lets internet peers complete a handshake.
+    #[test]
+    fn only_local_addresses_may_push() {
+        let from = |a: &str| local_source(&IncomingAddr::Ip(a.parse().unwrap()));
+        for local in [
+            "192.168.1.9:5",
+            "10.0.0.2:5",
+            "[fe80::1]:5",
+            "[::ffff:192.168.1.9]:5",
+        ] {
+            assert!(from(local).is_some(), "{local}");
+        }
+        for public in ["8.8.8.8:5", "[2001:db8::1]:5", "[::ffff:8.8.8.8]:5"] {
+            assert!(from(public).is_none(), "{public}");
+        }
+    }
 }

@@ -9,15 +9,17 @@ use std::{
 
 use dindu_core::{
     CancellationToken, Endpoint, EndpointAddr, Progress, SecretKey,
+    discovery::{self, DiscoveryConfig, PeerTable},
     fsutil::ConflictPolicy,
     manifest::{self, Entry, EntryKind, Manifest},
     net::{self, NetConfig},
-    proto::{self, ClientMsg, ServerMsg},
+    proto::{self, ClientMsg, PushReply, ServerMsg},
     rate::{MIN_RATE_BPS, RateLimiter},
     recv::{self, ReceiveOptions},
     send::{self, SendOptions, SendOutcome},
     ticket::Ticket,
 };
+use iroh::endpoint::{QuicTransportConfig, presets};
 
 async fn endpoint() -> Endpoint {
     net::bind(SecretKey::generate(), &NetConfig::default())
@@ -1266,4 +1268,308 @@ async fn transfer_via_public_relay() {
         hash_file(&src),
         hash_file(&tmp.path().join("d").join("a.bin"))
     );
+}
+
+/// A server that takes every push and hands it to the returned channel.
+fn push_server(
+    ep: &Endpoint,
+) -> (
+    send::Server,
+    tokio::sync::mpsc::UnboundedReceiver<send::PushRequest>,
+) {
+    let server = send::Server::new(ep.clone(), Default::default());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    server.set_push_handler(Some(Arc::new(move |request| {
+        tx.send(request).unwrap();
+        PushReply::Delivered
+    })));
+    (server, rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearby_pc_receives_a_pushed_offer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("pushed.bin");
+    write_pattern(&src, 300_000, 9);
+    let (a, b) = (endpoint().await, endpoint().await);
+    let sender = send::Server::new(a.clone(), Default::default());
+    let (_receiver, mut requests) = push_server(&b);
+    let share = Arc::new(manifest::build(std::slice::from_ref(&src), 64 * 1024).unwrap());
+    let to = loopback_addr(&b);
+    let sending = tokio::spawn(async move {
+        discovery::send_to(
+            &sender,
+            to,
+            "Sender PC",
+            share,
+            SendOptions::default(),
+            Arc::new(Progress::default()),
+            None,
+        )
+        .await
+    });
+
+    let request = tokio::time::timeout(Duration::from_secs(30), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.from, a.id());
+    assert_eq!(request.name, "Sender PC");
+    let dest = tmp.path().join("dest");
+    let report = recv::receive(
+        &b,
+        &request.ticket(),
+        ReceiveOptions::new(&dest),
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+        async |_| true,
+    )
+    .await
+    .unwrap();
+    assert!(report.accepted);
+    assert_eq!(hash_file(&src), hash_file(&dest.join("pushed.bin")));
+    assert!(matches!(
+        sending.await.unwrap().unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_is_not_offered_while_discovery_is_off() {
+    let (a, b) = (endpoint().await, endpoint().await);
+    let server = send::Server::new(b.clone(), Default::default());
+    let connect = || {
+        let (a, to) = (a.clone(), loopback_addr(&b));
+        async move {
+            let attempt = a.connect(to, proto::PUSH_ALPN);
+            tokio::time::timeout(Duration::from_secs(20), attempt)
+                .await
+                .expect("must fail fast")
+        }
+    };
+    // Nothing offered at all.
+    assert!(connect().await.is_err());
+
+    // An open invitation must not open the push protocol, nor be affected.
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("f");
+    std::fs::write(&src, b"x").unwrap();
+    let share = Arc::new(manifest::build(&[src], 64 * 1024).unwrap());
+    let ticket = Ticket::new(loopback_addr(&b), Duration::from_secs(60));
+    let serving = server.serve(
+        share,
+        &ticket,
+        SendOptions::default(),
+        Arc::new(Progress::default()),
+        None,
+    );
+    tokio::pin!(serving);
+    tokio::select! {
+        biased;
+        r = &mut serving => panic!("invitation ended: {r:?}"),
+        r = connect() => assert!(r.is_err()),
+    }
+    // Switching the handler on and off again leaves it refused.
+    server.set_push_handler(Some(Arc::new(|_| PushReply::Delivered)));
+    server.set_push_handler(None);
+    tokio::select! {
+        biased;
+        r = &mut serving => panic!("invitation ended: {r:?}"),
+        r = connect() => assert!(r.is_err()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_pc_ends_the_push_with_a_reason() {
+    let (a, b) = (endpoint().await, endpoint().await);
+    let sender = send::Server::new(a.clone(), Default::default());
+    let receiver = send::Server::new(b.clone(), Default::default());
+    receiver.set_push_handler(Some(Arc::new(|_| PushReply::Busy)));
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("f");
+    std::fs::write(&src, b"x").unwrap();
+    let share = Arc::new(manifest::build(&[src], 64 * 1024).unwrap());
+    let err = discovery::send_to(
+        &sender,
+        loopback_addr(&b),
+        "Sender PC",
+        share,
+        SendOptions::default(),
+        Arc::new(Progress::default()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("already has a request"),
+        "{err:#}"
+    );
+}
+
+/// Receives from `a`, which accepts the connection and then does nothing, and
+/// expects the offer time limit to end it.
+async fn expect_offer_timeout(a: Endpoint) {
+    let b = endpoint().await;
+    let ticket = Ticket::new(loopback_addr(&a), Duration::from_secs(60));
+    let silent = tokio::spawn({
+        let a = a.clone();
+        async move {
+            let conn = a.accept().await.unwrap().await.unwrap();
+            conn.closed().await;
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut opts = ReceiveOptions::new(tmp.path());
+    opts.offer_timeout = Some(Duration::from_secs(2));
+    let receiving = recv::receive(
+        &b,
+        &ticket,
+        opts,
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+        async |_| true,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(20), receiving)
+        .await
+        .expect("the offer time limit did not apply")
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("did not present"), "{err:#}");
+    silent.abort();
+}
+
+/// A pushed receive must not wait on a PC that never presents an offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_sender_hits_the_offer_timeout() {
+    expect_offer_timeout(endpoint().await).await;
+}
+
+/// Nor on one that grants no stream to ask for the offer on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_granting_no_stream_hits_the_offer_timeout() {
+    let no_streams = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(0u32.into())
+        .build();
+    let a = Endpoint::builder(presets::Minimal)
+        .alpns(vec![proto::ALPN.to_vec()])
+        .transport_config(no_streams)
+        .bind()
+        .await
+        .unwrap();
+    expect_offer_timeout(a).await;
+}
+
+/// An offer nobody answers ends when its deadline passes or the sender leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undecided_offer_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("f");
+    std::fs::write(&src, b"x").unwrap();
+    let (a, b) = (endpoint().await, endpoint().await);
+    let server = send::Server::new(a.clone(), Default::default());
+    let share = Arc::new(manifest::build(&[src], 64 * 1024).unwrap());
+
+    for (decision_timeout, expected) in [
+        (Some(Duration::from_secs(1)), "not answered in time"),
+        (None, "withdrew the offer"),
+    ] {
+        let ticket = Ticket::new(loopback_addr(&a), Duration::from_secs(60));
+        let serving = server.serve(
+            share.clone(),
+            &ticket,
+            SendOptions::default(),
+            Arc::new(Progress::default()),
+            None,
+        );
+        let (offered_tx, offered) = tokio::sync::oneshot::channel();
+        let mut opts = ReceiveOptions::new(tmp.path().join("dest"));
+        opts.decision_timeout = decision_timeout;
+        let receiving = recv::receive(
+            &b,
+            &ticket,
+            opts,
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+            async |_| {
+                offered_tx.send(()).unwrap();
+                std::future::pending().await
+            },
+        );
+        // With no deadline of its own, the receiver must notice the sender
+        // cancelling, which dropping `serving` does once the offer is up. After
+        // a timeout the invitation stays open for a reconnect, as it should.
+        let sender_leaves = async {
+            let cancel_after_offer = async {
+                offered.await.unwrap();
+                if decision_timeout.is_some() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                // First, so the invitation is open before the receiver dials.
+                biased;
+                _ = serving => {}
+                _ = cancel_after_offer => {}
+            }
+        };
+        tokio::pin!(receiving);
+        let received = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                _ = sender_leaves => receiving.await,
+                r = &mut receiving => r,
+            }
+        })
+        .await
+        .expect("an undecided offer must end");
+        let err = received.unwrap_err();
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
+}
+
+/// Real multicast between two instances; needs an active IPv4 network adapter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_instances_discover_each_other() {
+    let cfg = DiscoveryConfig {
+        port: 47_999, // not the app's, so a running app does not join in
+        interval: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let start = |name: &'static str| async move {
+        let key = SecretKey::generate();
+        let ep = net::bind(key.clone(), &NetConfig::default()).await.unwrap();
+        let peers = Arc::new(PeerTable::default());
+        let task = tokio::spawn({
+            let (peers, ep) = (peers.clone(), ep.clone());
+            async move {
+                let server = send::Server::new(ep, Default::default());
+                let reply = Arc::new(|_| PushReply::Busy);
+                discovery::run(&server, &key, name, &cfg, &peers, reply).await
+            }
+        });
+        (ep, peers, task)
+    };
+    let a = start("Alpha").await;
+    let b = start("Bravo").await;
+    let found = async {
+        loop {
+            let (seen_by_a, seen_by_b) = (a.1.list(), b.1.list());
+            if seen_by_a
+                .iter()
+                .any(|p| p.id == b.0.id() && p.name == "Bravo")
+                && seen_by_b
+                    .iter()
+                    .any(|p| p.id == a.0.id() && p.name == "Alpha")
+            {
+                // A PC never lists itself.
+                assert!(seen_by_a.iter().all(|p| p.id != a.0.id()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), found)
+        .await
+        .expect("instances did not find each other");
+    a.2.abort();
+    b.2.abort();
 }

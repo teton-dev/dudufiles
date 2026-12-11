@@ -114,6 +114,49 @@ public sealed class InteropTransferTests : IDisposable
             Assert.Equal(File.ReadAllBytes(files[i]), File.ReadAllBytes(Path.Combine(_dir, $"in{i}", $"f{i}.bin")));
     }
 
+    /// <summary>
+    /// Two clients find each other by multicast and one sends to the other without a code.
+    /// Needs an active IPv4 network adapter.
+    /// </summary>
+    [Fact]
+    public void SendToANearbyPc()
+    {
+        string src = Path.Combine(_dir, "nearby.txt");
+        File.WriteAllText(src, "hello neighbour");
+        string dest = Path.Combine(_dir, "nearby-inbox");
+        using var sender = NewClient("na");
+        using var receiver = NewClient("nb");
+        var (ss, rs) = (new List<DinduEvent>(), new List<DinduEvent>());
+        sender.StartDiscovery("Sender PC");
+        receiver.StartDiscovery("Receiver PC");
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (!sender.NearbyPeers().Any(p => p.Id == receiver.DeviceId && p.Name == "Receiver PC"))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "the receiver was not discovered");
+            Thread.Sleep(100);
+        }
+
+        ulong send = sender.StartSendToPeer([src], receiver.DeviceId);
+        var incoming = WaitFor(receiver, 0, "incoming", rs);
+        Assert.Equal("Sender PC", incoming.Name);
+        Assert.Equal(sender.DeviceId, incoming.Peer);
+        ulong recv = receiver.StartReceivePush(incoming.Request!.Value, dest, ConflictPolicy.Rename);
+        Assert.Throws<DinduException>(() => receiver.StartReceivePush(incoming.Request!.Value, dest, ConflictPolicy.Rename));
+        var offer = WaitFor(receiver, recv, "offer", rs);
+        Assert.Equal(sender.DeviceId, offer.Sender);
+        Assert.False(Directory.Exists(dest)); // nothing is saved before accepting
+        WaitSeen(sender, send, "request_sent", ss);
+        Assert.True(receiver.Respond(recv, accept: true));
+        WaitFor(receiver, recv, "completed", rs);
+        WaitSeen(sender, send, "completed", ss);
+        Assert.Equal("hello neighbour", File.ReadAllText(Path.Combine(dest, "nearby.txt")));
+        Assert.DoesNotContain(ss, e => e.Kind == "ticket");
+
+        receiver.StopDiscovery();
+        Assert.Empty(receiver.NearbyPeers());
+    }
+
     /// <summary>Events of concurrent operations arrive in any order.</summary>
     private static DinduEvent WaitSeen(DinduClient c, ulong op, string kind, List<DinduEvent> seen) =>
         seen.FirstOrDefault(e => e.Op == op && e.Kind == kind) ?? WaitFor(c, op, kind, seen);

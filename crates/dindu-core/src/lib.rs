@@ -1,6 +1,7 @@
 //! Dindufiles core: identity, encrypted P2P transport, transfer protocol and
 //! filesystem safety. Has no UI dependencies.
 
+pub mod discovery;
 pub mod fsutil;
 pub mod identity;
 pub mod manifest;

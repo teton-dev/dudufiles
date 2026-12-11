@@ -54,6 +54,11 @@ pub struct ReceiveOptions {
     /// Receives the new path kind whenever the connection's path changes
     /// (e.g. relayed → direct after hole punching).
     pub path_events: Option<mpsc::UnboundedSender<PathKind>>,
+    /// How long the sender has to connect and present its offer; `None` waits as
+    /// long as the connection lives. Set for senders the user did not choose.
+    pub offer_timeout: Option<Duration>,
+    /// How long `approve` may take; `None` waits as long as the sender does.
+    pub decision_timeout: Option<Duration>,
 }
 
 impl ReceiveOptions {
@@ -67,6 +72,8 @@ impl ReceiveOptions {
             keep_mtime: true,
             limiter: None,
             path_events: None,
+            offer_timeout: None,
+            decision_timeout: None,
         }
     }
 }
@@ -100,8 +107,8 @@ const ALLOCATION_UNIT_BYTES: u64 = 4096;
 #[derive(Debug, thiserror::Error)]
 #[error(
     "not enough free space in {}: this download needs {} but only {} is free. \
-     Nothing was saved. Free up space or choose another folder, then use the same \
-     invitation again",
+     Nothing was saved. Free up space or choose another folder, then try again (an \
+     invitation code you were given still works)",
     dest.display(),
     human_bytes(*needed_bytes),
     human_bytes(*free_bytes)
@@ -171,7 +178,7 @@ fn explain_full_disk(e: anyhow::Error) -> anyhow::Error {
     if full {
         e.context(
             "the destination drive filled up while receiving. Free up space or choose \
-             another folder, then use the same invitation again",
+             another folder, then try again (an invitation code you were given still works)",
         )
     } else {
         e
@@ -367,6 +374,18 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// Fails with `what` if `fut` is not done within `limit`.
+async fn within<T>(
+    limit: Option<Duration>,
+    what: &'static str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, fut).await.context(what)?,
+        None => fut.await,
+    }
+}
+
 /// Connects using `ticket`, asks `approve` whether to accept, then receives.
 ///
 /// Cancelling `cancel` stops the operation at any stage. Once data is being
@@ -384,33 +403,40 @@ where
     F: AsyncFnOnce(OfferSummary) -> bool,
 {
     let start = Instant::now();
-    let conn = unless_cancelled(&cancel, async {
-        endpoint
+    // Everything up to the offer is one stage, under one limit: each await in it
+    // depends on the sender.
+    let until_offer = async {
+        let conn = endpoint
             .connect(ticket.addr.clone(), proto::ALPN)
             .await
-            .context("could not connect to sender")
-    })
-    .await?;
+            .context("could not connect to sender")?;
+        let (path, _) = path_kind(&conn);
+        let path_watch = opts.path_events.clone().map(|tx| {
+            AbortOnDropHandle::new(tokio::spawn(watch_path(conn.clone(), path, move |p| {
+                let _ = tx.send(p);
+            })))
+        });
+        let (mut cs, mut cr) = conn.open_bi().await?;
+        proto::write_msg(
+            &mut cs,
+            &ClientMsg::Hello {
+                version: proto::PROTOCOL_VERSION,
+                secret: ticket.secret,
+            },
+        )
+        .await?;
+        let offer = proto::expect_msg::<_, ServerMsg>(&mut cr, MAX_MANIFEST_MSG).await?;
+        Ok((conn, path, path_watch, cs, cr, offer))
+    };
+    let until_offer = within(
+        opts.offer_timeout,
+        "the sender did not present its offer in time",
+        until_offer,
+    );
+    // `_cr` is held to the end: dropping it would tell the sender to stop sending.
+    let (conn, path, _path_watch, mut cs, _cr, offer) =
+        unless_cancelled(&cancel, until_offer).await?;
     let sender = conn.remote_id();
-    let (path, _) = path_kind(&conn);
-    let _path_watch = opts.path_events.clone().map(|tx| {
-        AbortOnDropHandle::new(tokio::spawn(watch_path(conn.clone(), path, move |p| {
-            let _ = tx.send(p);
-        })))
-    });
-    let (mut cs, mut cr) = conn.open_bi().await?;
-    proto::write_msg(
-        &mut cs,
-        &ClientMsg::Hello {
-            version: proto::PROTOCOL_VERSION,
-            secret: ticket.secret,
-        },
-    )
-    .await?;
-    let offer = unless_cancelled(&cancel, async {
-        Ok(proto::expect_msg::<_, ServerMsg>(&mut cr, MAX_MANIFEST_MSG).await?)
-    })
-    .await?;
     let manifest = match offer {
         ServerMsg::Offer(m) => m,
         ServerMsg::Reject(r) => bail!("sender rejected the connection: {r:?}"),
@@ -438,7 +464,19 @@ where
         elapsed: Duration::ZERO,
     };
 
-    let accepted = match unless_cancelled(&cancel, async { Ok(approve(summary).await) }).await {
+    let decision = async {
+        tokio::select! {
+            accepted = approve(summary) => Ok(accepted),
+            // The sender cancelled or gave up: there is nothing left to accept.
+            e = conn.closed() => Err(anyhow!("the sender withdrew the offer: {e}")),
+        }
+    };
+    let decision = within(
+        opts.decision_timeout,
+        "the offer was not answered in time",
+        decision,
+    );
+    let accepted = match unless_cancelled(&cancel, decision).await {
         Ok(a) => a,
         Err(e) => {
             conn.close(codes::CANCELLED.into(), b"cancelled");

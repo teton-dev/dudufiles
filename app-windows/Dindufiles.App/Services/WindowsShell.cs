@@ -39,6 +39,41 @@ public static partial class WindowsShell
         return (await picker.PickSingleFolderAsync())?.Path;
     }
 
+    /// <summary>Restores the window if minimized and flashes it until it is looked at.</summary>
+    public static void DemandAttention(Microsoft.UI.Xaml.Window window)
+    {
+        if (window.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter
+            { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized } presenter)
+        {
+            presenter.Restore();
+        }
+        window.Activate();
+        var info = new FlashInfo
+        {
+            Size = (uint)Marshal.SizeOf<FlashInfo>(),
+            Window = WinRT.Interop.WindowNative.GetWindowHandle(window),
+            Flags = FlashAll | FlashUntilForeground,
+        };
+        FlashWindowEx(ref info);
+    }
+
+    private const uint FlashAll = 3;
+    private const uint FlashUntilForeground = 12;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FlashInfo
+    {
+        public uint Size;
+        public nint Window;
+        public uint Flags;
+        public uint Count;
+        public uint TimeoutMs;
+    }
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FlashWindowEx(ref FlashInfo info);
+
     /// <summary>Opens a folder in Explorer. Never used to open received files themselves.</summary>
     public static void OpenFolder(string path) =>
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = false });

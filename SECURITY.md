@@ -19,6 +19,7 @@ Unbuilt parts are marked **(planned)**.
 | Compromised signaling/rendezvous server **(planned)** | Sees and alters signaling messages | Impersonate a trusted peer, MITM pairing |
 | Compromised or malicious relay (n0's public relays when relays are on) | Sees and alters relayed packets, both peers' IP addresses and endpoint IDs, timing and volume | Read data, tamper, impersonate a peer: all prevented by end-to-end QUIC/TLS with the endpoint ID pinned in the ticket. Can deny service or log metadata. |
 | Ticket thief | Obtains an invitation ticket | Download the offered files |
+| Device on the same LAN (Nearby PCs on) | Sends beacons under any name; opens push connections | Pose as another PC, get a user to accept unwanted files, flood requests |
 | Local unprivileged attacker | Can create files and junctions on the receiver | Redirect writes |
 
 ### Out of scope
@@ -54,10 +55,18 @@ Unbuilt parts are marked **(planned)**.
 - **Receiver authorization:** the receiver must present the secret over the encrypted channel. The comparison is constant-time.
   - Several invitations can be open at once. One accept loop matches the secret in each `Hello` against all open invitations (constant-time each) and hands the connection to the match. A wrong secret cannot be attributed to one invitation, so **5 unknown-secret attempts revoke every open invitation that is still waiting for its receiver**; transfers already in progress are not interrupted. The count resets when no invitation is open. (With one invitation this is the previous per-invitation rule.) Guessing a 128-bit secret is infeasible anyway; this is defence in depth, and it lets anyone who can reach the port cancel waiting invitations (DoS, accepted).
   - While a receiver is being served, a second connection with the same secret is refused (`Busy`). A failed or dropped connection releases the invitation for a reconnect.
-  - At most 32 connections may be in the handshake/`Hello` phase at once (15 s timeout each); more are refused. With no invitation open, every incoming connection is refused before the QUIC handshake completes.
+  - At most 32 connections may be in the handshake/`Hello` phase at once (15 s timeout each); more are refused. With no invitation open, every incoming connection is refused before the QUIC handshake completes (unless Nearby PCs is on and the connection comes from a local address, below).
   - The ticket expires (default 1 h).
   - It is **one-time**: the sender stops serving after one completed transfer unless the user asks otherwise.
 - **Ticket confidentiality:** anyone holding the ticket before it is used can claim the transfer. Share tickets over a channel you trust. The receiver still sees and approves the offer, and the sender sees the receiver's Endpoint ID.
+
+### Nearby PCs (implemented, off by default)
+- **What it grants:** only the right to ask. Nothing is saved until the user accepts the same offer review as with a code, and the pop-up's default button is "Not now", so pressing Enter cannot accept.
+- **Identity:** the sender connects to the exact device ID that was clicked, and TLS fails unless that key answers. The beacon's signature stops another device renaming or redirecting that ID's entry from scratch.
+- **Names are not trustworthy.** Any device can announce any name under its own ID. The list, the pop-up and the card always show the short ID next to the name, but a user who does not compare IDs can be fooled by a look-alike.
+- **Replay:** a recorded beacon can be replayed from another local address, adding a dead or wrong address to the entry. The connection still fails TLS unless it reaches the real key (denial of service only).
+- **Exposure while on:** the push protocol is offered only to loopback, private, link-local, unique-local and 100.64.0.0/10 (carrier-grade NAT, also used by VPNs such as Tailscale) source addresses; names are limited to 63 bytes without control or bidirectional characters; requests are capped at 4 open at once, one per device ID. A device can create new IDs, so it can still occupy those 4 places or raise repeated pop-ups. A request that produces no offer within 30 s is dropped without showing anything, an unanswered offer is dropped after 15 min, and message buffers grow only as data arrives. A device that keeps presenting an offer and withdrawing it still leaves a failed entry and raises the window each time. Turning Nearby PCs off ends new requests.
+- **Denial of service that remains:** a hostile device can crowd real PCs out of the list (64 entries, 200 beacons/s), pin an entry to dead addresses or an old name by replaying beacons, or hold the 32 handshake slots, which also delays receivers of open invitations.
 
 ### Short pairing codes (planned, M2)
 A code like `7-tulip-orbit-canvas` holds about 40 bits. It is used only as a **PAKE** password (SPAKE2 or CPace from an audited crate) between the two clients, through the rendezvous server. The PAKE yields a key that authenticates the exchange of full Endpoint IDs.
@@ -82,6 +91,7 @@ Peers are remembered by Endpoint ID, so later connections are authenticated by T
 | Rendezvous **(planned)** | Endpoint IDs, IPs, pairing timing. No file metadata |
 | Relay **(planned)** | Endpoint IDs, IPs, timing, volume |
 | Local disk | identity.key (DPAPI), `.dindu-part` files, received files with Mark of the Web |
+| Anyone on the LAN (Nearby PCs on) | The Windows PC name, the device ID (stable across networks), local IP addresses, and that the app is running |
 
 The desktop app receives events from the core over an in-process C ABI. `ticket` events contain the invitation secret and are never logged by the core or the app.
 

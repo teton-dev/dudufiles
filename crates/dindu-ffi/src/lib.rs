@@ -10,6 +10,10 @@
 //!   `cancelled` or `failed`), even if its task panics.
 //! - Every export catches panics; an unwind across `extern "C"` would abort the UI.
 //! - Events may contain the invitation secret (`ticket`). They are never logged.
+//! - LAN discovery is off until [`dindu_discovery_start`]. While on, a nearby PC
+//!   can ask this one to receive: that arrives as an `incoming` event, and the
+//!   app starts the receive with [`dindu_receive_push`], which then behaves like
+//!   any other (nothing is saved until the offer is accepted).
 //! - Any number of sends and receives may run at once (up to [`MAX_ACTIVE_OPS`]).
 //!   Sends share one [`send::Server`], which routes each connection to its
 //!   invitation. Upload and download limits are client-wide and apply to the
@@ -21,7 +25,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -29,14 +33,17 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use dindu_core::{
-    CancellationToken, Cancelled, Endpoint, Progress, SecretKey,
+    CancellationToken, Cancelled, Endpoint, EndpointId, Progress, SecretKey,
+    discovery::{self, DiscoveryConfig, Peer, PeerTable},
     fsutil::ConflictPolicy,
     identity,
-    manifest::{self, EntryKind},
+    manifest::{self, EntryKind, LocalManifest},
     net::{self, NetConfig},
+    proto::PushReply,
     rate::RateLimiter,
     recv::{self, OfferSummary, ReceiveOptions},
-    send::{self, SendEvent, SendOptions, SendOutcome},
+    sanitize,
+    send::{self, PushHandler, PushRequest, SendEvent, SendOptions, SendOutcome},
     ticket::Ticket,
 };
 use serde::Serialize;
@@ -47,7 +54,7 @@ use tokio::{
 };
 
 /// Bumped on any incompatible change to exports, structs or event JSON.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 pub const DINDU_OK: i32 = 0;
 pub const DINDU_NO_EVENT: i32 = 1;
@@ -66,6 +73,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Operations (sends and receives) running at once. Each transfer holds up to
 /// `streams × 5` chunk buffers and a blocking thread per stream.
 pub const MAX_ACTIVE_OPS: usize = 16;
+/// Requests from nearby PCs that may be open at once (one per PC), so other
+/// devices cannot fill the operation slots.
+const MAX_INCOMING: usize = 4;
+/// `op` of events that belong to the client rather than to an operation.
+const CLIENT_EVENT: u64 = 0;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -84,8 +96,26 @@ struct OfferEntry {
 }
 
 #[derive(Serialize)]
+struct NearbyPeer {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum EventKind {
+    /// A nearby PC wants to send; answer with [`dindu_receive_push`].
+    Incoming {
+        request: u64,
+        name: String,
+        peer: String,
+    },
+    /// Discovery stopped because of an error.
+    DiscoveryFailed {
+        error: String,
+    },
+    /// The chosen nearby PC has the request and is deciding.
+    RequestSent,
     Ticket {
         ticket: String,
         addresses: Vec<String>,
@@ -154,6 +184,23 @@ struct Op {
     progress: Arc<Progress>,
     /// Pending accept/decline answer for a receive offer.
     decision: Mutex<Option<oneshot::Sender<bool>>>,
+    /// The nearby PC whose request started this receive.
+    pushed_by: Option<EndpointId>,
+}
+
+/// LAN discovery state.
+#[derive(Default)]
+struct Nearby {
+    /// Stops the running discovery task; `None` while off.
+    running: Mutex<Option<CancellationToken>>,
+    /// Held by the discovery task, so a restart waits for the old one to withdraw.
+    gate: tokio::sync::Mutex<()>,
+    peers: PeerTable,
+    /// How this PC introduces itself.
+    name: Mutex<String>,
+    /// Requests announced to the app and not yet started.
+    requests: Mutex<HashMap<u64, PushRequest>>,
+    next_request: AtomicU64,
 }
 
 struct Shared {
@@ -168,6 +215,7 @@ struct Shared {
     /// Client-wide caps (bytes/s, 0 = unlimited) over all sends / all receives.
     upload: Arc<RateLimiter>,
     download: Arc<RateLimiter>,
+    nearby: Nearby,
 }
 
 impl Shared {
@@ -197,6 +245,87 @@ impl Shared {
     fn op(&self, id: u64) -> Option<Arc<Op>> {
         self.ops.lock().unwrap().get(&id).cloned()
     }
+
+    /// The nearby PCs. Empty as soon as discovery is turned off, though the
+    /// task takes a moment longer to wind down.
+    fn nearby_peers(&self) -> Vec<Peer> {
+        if self.nearby.running.lock().unwrap().is_some() {
+            self.nearby.peers.list()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Takes a request from a nearby PC if the limits allow it.
+    fn take_push(&self, request: PushRequest) -> PushReply {
+        let ops = self.ops.lock().unwrap();
+        let mut requests = self.nearby.requests.lock().unwrap();
+        // `Delivered` promises the app can start it.
+        if ops.len() + requests.len() >= MAX_ACTIVE_OPS {
+            return PushReply::Busy;
+        }
+        let open = ops
+            .values()
+            .filter_map(|op| op.pushed_by)
+            .chain(requests.values().map(|r| r.from));
+        let (mut count, mut same_pc) = (0, false);
+        for from in open {
+            count += 1;
+            same_pc |= from == request.from;
+        }
+        if same_pc || count >= MAX_INCOMING {
+            return PushReply::Busy;
+        }
+        let id = self.nearby.next_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let event = EventKind::Incoming {
+            request: id,
+            name: request.name.clone(),
+            peer: request.from.to_string(),
+        };
+        requests.insert(id, request);
+        drop((ops, requests));
+        self.emit(CLIENT_EVENT, event);
+        PushReply::Delivered
+    }
+
+    /// Runs discovery until `stop` is cancelled or it fails.
+    async fn discover(self: Arc<Self>, stop: CancellationToken) {
+        let _turn = self.nearby.gate.lock().await;
+        // Weak: the server holds the handler and `self` holds the server.
+        let weak: Weak<Self> = Arc::downgrade(&self);
+        let stopped = stop.clone();
+        let on_push: PushHandler = Arc::new(move |request| match weak.upgrade() {
+            Some(shared) if !stopped.is_cancelled() => shared.take_push(request),
+            _ => PushReply::Busy,
+        });
+        let name = self.nearby.name.lock().unwrap().clone();
+        let run = async {
+            let server = self.server().await?;
+            discovery::run(
+                server,
+                &self.key,
+                &name,
+                &DiscoveryConfig::default(),
+                &self.nearby.peers,
+                on_push,
+            )
+            .await
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {}
+            r = run => if let Err(e) = r {
+                self.emit(CLIENT_EVENT, EventKind::DiscoveryFailed { error: format!("{e:#}") });
+            }
+        }
+        self.nearby.requests.lock().unwrap().clear();
+    }
+
+    fn stop_discovery(&self) {
+        if let Some(stop) = self.nearby.running.lock().unwrap().take() {
+            stop.cancel();
+        }
+    }
 }
 
 /// Opaque client handle.
@@ -209,7 +338,7 @@ pub struct Client {
 impl Client {
     /// Starts an operation. `body` returns the terminal event on success.
     /// Returns `None` if [`MAX_ACTIVE_OPS`] operations are already running.
-    fn start<F, Fut>(&self, body: F) -> Option<u64>
+    fn start<F, Fut>(&self, pushed_by: Option<EndpointId>, body: F) -> Option<u64>
     where
         F: FnOnce(Arc<Shared>, u64, Arc<Op>) -> Fut,
         Fut: Future<Output = Result<EventKind>> + Send + 'static,
@@ -219,6 +348,7 @@ impl Client {
             cancel: CancellationToken::new(),
             progress: Arc::new(Progress::default()),
             decision: Mutex::new(None),
+            pushed_by,
         });
         {
             let mut ops = self.shared.ops.lock().unwrap();
@@ -349,6 +479,7 @@ pub unsafe extern "C" fn dindu_client_new(
                 next_op: AtomicU64::new(0),
                 upload: Arc::new(RateLimiter::new(0)),
                 download: Arc::new(RateLimiter::new(0)),
+                nearby: Nearby::default(),
             }),
             tasks: Mutex::new(JoinSet::new()),
         };
@@ -370,6 +501,7 @@ pub unsafe extern "C" fn dindu_client_free(client: *mut Client) {
             return DINDU_OK;
         }
         let client = unsafe { Box::from_raw(client) };
+        client.shared.stop_discovery();
         for op in client.shared.ops.lock().unwrap().values() {
             op.cancel.cancel();
         }
@@ -534,6 +666,154 @@ pub unsafe extern "C" fn dindu_respond(client: *const Client, op: u64, accept: b
     })
 }
 
+/// Turns LAN discovery on: announces this PC as `name`, lists others (see
+/// [`dindu_discovery_peers`]) and accepts their requests to send. Failures are
+/// reported with a `discovery_failed` event. Calling it again restarts.
+///
+/// # Safety
+/// `client` valid; `name` NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_discovery_start(client: *const Client, name: *const c_char) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        let Some(name) = (unsafe { arg_str(name) }).filter(|n| sanitize::is_device_name(n)) else {
+            return DINDU_INVALID_ARG;
+        };
+        c.shared.stop_discovery();
+        let stop = CancellationToken::new();
+        *c.shared.nearby.running.lock().unwrap() = Some(stop.clone());
+        *c.shared.nearby.name.lock().unwrap() = name.to_owned();
+        c.rt.spawn(c.shared.clone().discover(stop));
+        DINDU_OK
+    })
+}
+
+/// Turns LAN discovery off: this PC stops announcing itself and refuses requests.
+/// Transfers already started continue.
+///
+/// # Safety
+/// `client` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_discovery_stop(client: *const Client) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        c.shared.stop_discovery();
+        DINDU_OK
+    })
+}
+
+/// Writes the nearby PCs as a JSON array of `{"id", "name"}` (empty while
+/// discovery is off).
+///
+/// # Safety
+/// `client` valid; `buf` valid for `cap` bytes; `out_len` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_discovery_peers(
+    client: *const Client,
+    buf: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        let peers: Vec<NearbyPeer> = c
+            .shared
+            .nearby_peers()
+            .into_iter()
+            .map(|p| NearbyPeer {
+                id: p.id.to_string(),
+                name: p.name,
+            })
+            .collect();
+        let json = serde_json::to_string(&peers).expect("peers serialize");
+        unsafe { write_out(json.as_bytes(), buf, cap, out_len) }
+    })
+}
+
+/// Offers files to a nearby PC listed by [`dindu_discovery_peers`]. Emits
+/// `request_sent`, then the same events as [`dindu_send_start`] without a
+/// `ticket`. Returns `DINDU_NOT_FOUND` if that PC is no longer listed.
+///
+/// # Safety
+/// `client` valid; strings NUL-terminated UTF-8; `out_op` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_send_to_peer(
+    client: *const Client,
+    paths_json: *const c_char,
+    peer_id: *const c_char,
+    out_op: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        let (Some(paths), Some(peer_id)) = (unsafe { arg_paths(paths_json) }, unsafe {
+            arg_str(peer_id)
+        }) else {
+            return DINDU_INVALID_ARG;
+        };
+        if out_op.is_null() {
+            return DINDU_INVALID_ARG;
+        }
+        let peers = c.shared.nearby_peers();
+        let Some(peer) = peers.into_iter().find(|p| p.id.to_string() == peer_id) else {
+            return DINDU_NOT_FOUND;
+        };
+        let Some(id) = start_send(c, paths, Delivery::Nearby(peer)) else {
+            return DINDU_BUSY;
+        };
+        unsafe { *out_op = id };
+        DINDU_OK
+    })
+}
+
+/// Receives what a nearby PC offered in the `incoming` event numbered `request`.
+/// Behaves as [`dindu_receive_start`]. Returns `DINDU_NOT_FOUND` if the request
+/// is gone (discovery was turned off) and drops it if the client is busy.
+///
+/// # Safety
+/// `client` valid; `dest_dir` NUL-terminated UTF-8; `out_op` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_receive_push(
+    client: *const Client,
+    request: u64,
+    dest_dir: *const c_char,
+    conflict: i32,
+    out_op: *mut u64,
+) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        let Some(dest) = (unsafe { arg_str(dest_dir) }) else {
+            return DINDU_INVALID_ARG;
+        };
+        let Some(conflict) = conflict_policy(conflict) else {
+            return DINDU_INVALID_ARG;
+        };
+        if out_op.is_null() {
+            return DINDU_INVALID_ARG;
+        }
+        let Some(push) = c.shared.nearby.requests.lock().unwrap().remove(&request) else {
+            return DINDU_NOT_FOUND;
+        };
+        let (ticket, dest) = (push.ticket(), PathBuf::from(dest));
+        let Some(id) = c.start(Some(push.from), move |shared, id, op| {
+            run_receive(shared, id, op, ticket, dest, conflict)
+        }) else {
+            return DINDU_BUSY;
+        };
+        unsafe { *out_op = id };
+        DINDU_OK
+    })
+}
+
 /// Starts offering files. `paths_json` is a JSON array of absolute paths.
 /// Emits `ticket`, then `connected`/`attempt_rejected`, then a terminal event.
 /// Several invitations may be open at once; returns `DINDU_BUSY` only when
@@ -552,33 +832,51 @@ pub unsafe extern "C" fn dindu_send_start(
         let Some(c) = (unsafe { client.as_ref() }) else {
             return DINDU_INVALID_ARG;
         };
-        let Some(json) = (unsafe { arg_str(paths_json) }) else {
+        let Some(paths) = (unsafe { arg_paths(paths_json) }) else {
             return DINDU_INVALID_ARG;
         };
         if out_op.is_null() || expires_min == 0 {
             return DINDU_INVALID_ARG;
         }
-        let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(json) else {
-            return DINDU_INVALID_ARG;
-        };
-        if paths.is_empty() {
-            return DINDU_INVALID_ARG;
-        }
         let ttl = Duration::from_secs(expires_min as u64 * 60);
-        // Cancelling drops `run_send`, which withdraws the invitation and closes
-        // its connection (see `send::Server::serve`).
-        let Some(id) = c.start(move |shared, id, op| async move {
-            let cancel = op.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(Cancelled.into()),
-                r = run_send(shared, id, op, paths, ttl) => r,
-            }
-        }) else {
+        let Some(id) = start_send(c, paths, Delivery::Invitation(ttl)) else {
             return DINDU_BUSY;
         };
         unsafe { *out_op = id };
         DINDU_OK
+    })
+}
+
+/// A non-empty JSON array of paths.
+///
+/// # Safety
+/// `p` must be null or a valid NUL-terminated string.
+unsafe fn arg_paths(p: *const c_char) -> Option<Vec<PathBuf>> {
+    let json = unsafe { arg_str(p) }?;
+    serde_json::from_str::<Vec<PathBuf>>(json)
+        .ok()
+        .filter(|paths| !paths.is_empty())
+}
+
+/// How the receiver learns about an offer.
+enum Delivery {
+    /// The user passes on an invitation code, valid this long.
+    Invitation(Duration),
+    /// A nearby PC is asked directly.
+    Nearby(Peer),
+}
+
+/// Starts a send; `None` if too many operations are running.
+fn start_send(c: &Client, paths: Vec<PathBuf>, delivery: Delivery) -> Option<u64> {
+    // Cancelling drops `run_send`, which withdraws the invitation and closes
+    // its connection (see `send::Server::serve`).
+    c.start(None, move |shared, id, op| async move {
+        let cancel = op.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Cancelled.into()),
+            r = run_send(shared, id, op, paths, delivery) => r,
+        }
     })
 }
 
@@ -587,7 +885,7 @@ async fn run_send(
     id: u64,
     op: Arc<Op>,
     paths: Vec<PathBuf>,
-    ttl: Duration,
+    delivery: Delivery,
 ) -> Result<EventKind> {
     let share =
         tokio::task::spawn_blocking(move || manifest::build(&paths, manifest::DEFAULT_CHUNK_SIZE))
@@ -600,29 +898,6 @@ async fn run_send(
         .validate()
         .context("selection cannot be sent")?;
     let (files, total_bytes) = (share.manifest.file_count(), share.manifest.total_bytes()?);
-    let skipped = share.skipped.len();
-    let endpoint = shared.endpoint().await?;
-    let server = shared.server().await?;
-    // With relays: wait (bounded) so the invitation carries the relay and the
-    // public address it reports. Without one, direct addresses still work.
-    net::wait_online(endpoint, &shared.net).await;
-    let ticket = Ticket::new(endpoint.addr(), ttl);
-    let addresses: Vec<String> = ticket.addr.ip_addrs().map(|a| a.to_string()).collect();
-    let relay = ticket.addr.relay_urls().next().map(|r| r.to_string());
-    if addresses.is_empty() && relay.is_none() {
-        bail!("no usable network address");
-    }
-    shared.emit(
-        id,
-        EventKind::Ticket {
-            ticket: ticket.encode(),
-            addresses,
-            relay,
-            files,
-            total_bytes,
-            skipped,
-        },
-    );
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let fwd = {
@@ -645,23 +920,29 @@ async fn run_send(
                     SendEvent::Declined { .. } => continue,
                     // A dropped or failed connection; the invitation stays valid.
                     SendEvent::ConnectionFailed { error } => EventKind::ConnectionLost { error },
+                    SendEvent::RequestDelivered => EventKind::RequestSent,
                 };
                 shared.emit(id, kind);
             }
         })
     };
+    let opts = SendOptions {
+        limiter: Some(shared.upload.clone()),
+    };
+    let (share, progress) = (Arc::new(share), op.progress.clone());
+    let server = shared.server().await?;
     let start = Instant::now();
-    let outcome = server
-        .serve(
-            Arc::new(share),
-            &ticket,
-            SendOptions {
-                limiter: Some(shared.upload.clone()),
-            },
-            op.progress.clone(),
-            Some(tx),
-        )
-        .await;
+    let outcome = match delivery {
+        Delivery::Invitation(ttl) => {
+            let ticket = announce_ticket(&shared, id, &share, ttl).await?;
+            server.serve(share, &ticket, opts, progress, Some(tx)).await
+        }
+        Delivery::Nearby(peer) => {
+            let name = shared.nearby.name.lock().unwrap().clone();
+            let to = peer.endpoint_addr();
+            discovery::send_to(server, to, &name, share, opts, progress, Some(tx)).await
+        }
+    };
     let _ = fwd.await; // all forwarded events precede the terminal one
     Ok(match outcome? {
         SendOutcome::Completed { peer } => EventKind::Completed {
@@ -674,6 +955,37 @@ async fn run_send(
         },
         SendOutcome::Declined { .. } => EventKind::Declined,
     })
+}
+
+/// Makes an invitation for `share` and emits it as the `ticket` event.
+async fn announce_ticket(
+    shared: &Shared,
+    id: u64,
+    share: &LocalManifest,
+    ttl: Duration,
+) -> Result<Ticket> {
+    let endpoint = shared.endpoint().await?;
+    // With relays: wait (bounded) so the invitation carries the relay and the
+    // public address it reports. Without one, direct addresses still work.
+    net::wait_online(endpoint, &shared.net).await;
+    let ticket = Ticket::new(endpoint.addr(), ttl);
+    let addresses: Vec<String> = ticket.addr.ip_addrs().map(|a| a.to_string()).collect();
+    let relay = ticket.addr.relay_urls().next().map(|r| r.to_string());
+    if addresses.is_empty() && relay.is_none() {
+        bail!("no usable network address");
+    }
+    shared.emit(
+        id,
+        EventKind::Ticket {
+            ticket: ticket.encode(),
+            addresses,
+            relay,
+            files: share.manifest.file_count(),
+            total_bytes: share.manifest.total_bytes()?,
+            skipped: share.skipped.len(),
+        },
+    );
+    Ok(ticket)
 }
 
 /// Starts receiving with a ticket into `dest_dir`.
@@ -701,11 +1013,8 @@ pub unsafe extern "C" fn dindu_receive_start(
         else {
             return DINDU_INVALID_ARG;
         };
-        let conflict = match conflict {
-            0 => ConflictPolicy::Rename,
-            1 => ConflictPolicy::Skip,
-            2 => ConflictPolicy::Fail,
-            _ => return DINDU_INVALID_ARG,
+        let Some(conflict) = conflict_policy(conflict) else {
+            return DINDU_INVALID_ARG;
         };
         let extra: Vec<std::net::SocketAddr> = if extra_addrs_json.is_null() {
             Vec::new()
@@ -719,8 +1028,13 @@ pub unsafe extern "C" fn dindu_receive_start(
             return DINDU_INVALID_ARG;
         }
         let (ticket, dest) = (ticket.to_owned(), PathBuf::from(dest));
-        let Some(id) = c.start(move |shared, id, op| {
-            run_receive(shared, id, op, ticket, dest, conflict, extra)
+        let Some(id) = c.start(None, move |shared, id, op| async move {
+            let mut ticket =
+                Ticket::decode(&ticket).map_err(|e| anyhow!("invalid invitation: {e}"))?;
+            for a in extra {
+                ticket.addr = ticket.addr.with_ip_addr(a);
+            }
+            run_receive(shared, id, op, ticket, dest, conflict).await
         }) else {
             return DINDU_BUSY;
         };
@@ -729,23 +1043,31 @@ pub unsafe extern "C" fn dindu_receive_start(
     })
 }
 
+fn conflict_policy(code: i32) -> Option<ConflictPolicy> {
+    match code {
+        0 => Some(ConflictPolicy::Rename),
+        1 => Some(ConflictPolicy::Skip),
+        2 => Some(ConflictPolicy::Fail),
+        _ => None,
+    }
+}
+
 async fn run_receive(
     shared: Arc<Shared>,
     id: u64,
     op: Arc<Op>,
-    ticket: String,
+    ticket: Ticket,
     dest: PathBuf,
     conflict: ConflictPolicy,
-    extra: Vec<std::net::SocketAddr>,
 ) -> Result<EventKind> {
-    let mut ticket = Ticket::decode(&ticket).map_err(|e| anyhow!("invalid invitation: {e}"))?;
-    for a in extra {
-        ticket.addr = ticket.addr.with_ip_addr(a);
-    }
     let endpoint = shared.endpoint().await?;
     let mut opts = ReceiveOptions::new(dest);
     opts.conflict = conflict;
     opts.limiter = Some(shared.download.clone());
+    if op.pushed_by.is_some() {
+        opts.offer_timeout = Some(discovery::PUSH_OFFER_TIMEOUT);
+        opts.decision_timeout = Some(discovery::PUSH_TTL);
+    }
     let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
     opts.path_events = Some(path_tx);
     let path_fwd = {
