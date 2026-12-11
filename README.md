@@ -41,17 +41,6 @@ dotnet build app-windows/Dindufiles.App -p:Platform=x64  # builds the Rust libra
 pwsh scripts/package-release.ps1                         # self-contained zip in dist/
 ```
 
-## Project layout
-
-| Path | What it is |
-|---|---|
-| `crates/dindu-core` | Transfer engine: QUIC transport, protocol, sending, receiving, Nearby PCs discovery |
-| `crates/dindu-ffi` | C ABI that the Windows app calls |
-| `crates/dindu-cli` | Command-line sender and receiver (`dindu`) |
-| `app-windows` | The WinUI 3 desktop app and its interop layer |
-
-"Dindufiles" and `dindu` are the internal names and still appear in code, crate names and on-disk identifiers.
-
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): design and technical decisions
