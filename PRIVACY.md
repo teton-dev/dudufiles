@@ -8,9 +8,12 @@ published by teton-dev (Microsoft Store and the release zip).
 
 ## Summary
 
-- Dudufiles has no accounts, no servers, no analytics, no telemetry and no ads.
-- Files go directly from the sending PC to the receiving PC over an encrypted
-  connection. They are not uploaded to us or anyone else.
+- Dudufiles has no accounts, no analytics, no telemetry and no ads. The developer
+  runs no servers.
+- Files travel end-to-end encrypted from the sending PC to the receiving PC. They
+  are never stored on any server, and nobody in between can read them.
+- To connect PCs on different networks, the app uses public relay servers run by
+  a third party (see "Relay servers" below). You can turn this off.
 - We (the developer) never receive your files, file names, invitations or
   device IDs.
 
@@ -30,21 +33,40 @@ addresses and, until it expires or is used, request the offered files.
 **Files and file names.** The receiver sees the names, sizes and folder
 structure of the files offered, and receives the file contents only after
 accepting. All of this travels over an end-to-end encrypted connection (QUIC
-with TLS 1.3) directly between the two PCs.
+with TLS 1.3) between the two PCs, directly or through a relay that cannot read it.
 
 **Network addresses.** Like any direct connection, each PC learns the other's
-IP address.
+IP address. With relays on, the invitation also contains your public IP address
+and the relay server's address.
+
+## Relay servers
+
+Most home routers block incoming connections. So that PCs on different networks
+can still connect, the app (by default) uses public relay servers operated by
+number0 (n0.computer), the maker of the networking library the app is built on.
+A relay helps the two PCs find a direct path through their routers and, if no
+direct path is possible, forwards the transfer.
+
+- What a relay can see: both PCs' IP addresses, their device IDs, and when and
+  how much data is exchanged.
+- What a relay cannot see: your files, file names or invitations. Everything is
+  end-to-end encrypted between the two PCs, and a relay cannot pretend to be
+  the other PC.
+- The app connects to a relay only once you start your first send or receive,
+  and stays connected until you close the app.
+- The app shows whether each transfer is direct or relayed.
+- To turn relays off, open the connection settings in the app and choose
+  "Direct only". Then no third-party server is contacted, and only PCs that can
+  reach each other directly (for example on the same network) can connect.
+
+The relay operator's own privacy terms apply to the data they handle.
 
 ## Data the app does not collect
 
-The app does not contact any server operated by the developer or a third
-party. It does not use relays, address lookup services or cloud storage in
-this version. It does not collect usage statistics, crash reports, contacts,
-location or advertising identifiers.
-
-If a later version adds an optional service (for example a relay or signaling
-server to connect PCs on different networks), this policy will be updated
-before that version is released, and the feature will be described in the app.
+Apart from the relay servers described above (which you can turn off), the app
+contacts no server. It uses no address lookup services or cloud storage. It does
+not collect usage statistics, crash reports, contacts, location or advertising
+identifiers.
 
 ## Storage and deletion
 

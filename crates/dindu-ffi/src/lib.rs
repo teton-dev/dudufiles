@@ -10,6 +10,10 @@
 //!   `cancelled` or `failed`), even if its task panics.
 //! - Every export catches panics; an unwind across `extern "C"` would abort the UI.
 //! - Events may contain the invitation secret (`ticket`). They are never logged.
+//! - Any number of sends and receives may run at once (up to [`MAX_ACTIVE_OPS`]).
+//!   Sends share one [`send::Server`], which routes each connection to its
+//!   invitation. Upload and download limits are client-wide and apply to the
+//!   combined traffic of all operations, including ones already running.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +34,7 @@ use dindu_core::{
     identity,
     manifest::{self, EntryKind},
     net::{self, NetConfig},
+    rate::RateLimiter,
     recv::{self, OfferSummary, ReceiveOptions},
     send::{self, SendEvent, SendOptions, SendOutcome},
     ticket::Ticket,
@@ -42,7 +47,7 @@ use tokio::{
 };
 
 /// Bumped on any incompatible change to exports, structs or event JSON.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 3;
 
 pub const DINDU_OK: i32 = 0;
 pub const DINDU_NO_EVENT: i32 = 1;
@@ -58,6 +63,9 @@ const MAX_QUEUED_EVENTS: usize = 4096;
 /// Entries listed in an `offer` event; the rest are summarized as `more`.
 const MAX_OFFER_ENTRIES: usize = 200;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Operations (sends and receives) running at once. Each transfer holds up to
+/// `streams × 5` chunk buffers and a blocking thread per stream.
+pub const MAX_ACTIVE_OPS: usize = 16;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -81,12 +89,18 @@ enum EventKind {
     Ticket {
         ticket: String,
         addresses: Vec<String>,
+        /// Relay server in the invitation, if any (NAT traversal / fallback).
+        relay: Option<String>,
         files: usize,
         total_bytes: u64,
         skipped: usize,
     },
     Connected {
         peer: String,
+        path: String,
+    },
+    /// The connection moved to another kind of path (e.g. relayed → direct).
+    PathChanged {
         path: String,
     },
     AttemptRejected {
@@ -146,12 +160,14 @@ struct Shared {
     key: SecretKey,
     net: NetConfig,
     endpoint: OnceCell<Endpoint>,
+    /// The endpoint's single accept loop, shared by all sends.
+    server: OnceCell<send::Server>,
     events: Mutex<VecDeque<String>>,
     ops: Mutex<HashMap<u64, Arc<Op>>>,
     next_op: AtomicU64,
-    /// Only one invitation may be served at a time: two `serve_once` loops on one
-    /// endpoint would steal each other's connections (and bad-secret budget).
-    send_active: AtomicBool,
+    /// Client-wide caps (bytes/s, 0 = unlimited) over all sends / all receives.
+    upload: Arc<RateLimiter>,
+    download: Arc<RateLimiter>,
 }
 
 impl Shared {
@@ -170,6 +186,14 @@ impl Shared {
             .await
     }
 
+    async fn server(&self) -> Result<&send::Server> {
+        let endpoint = self.endpoint().await?;
+        Ok(self
+            .server
+            .get_or_init(|| async { send::Server::new(endpoint.clone(), Default::default()) })
+            .await)
+    }
+
     fn op(&self, id: u64) -> Option<Arc<Op>> {
         self.ops.lock().unwrap().get(&id).cloned()
     }
@@ -184,7 +208,8 @@ pub struct Client {
 
 impl Client {
     /// Starts an operation. `body` returns the terminal event on success.
-    fn start<F, Fut>(&self, is_send: bool, body: F) -> u64
+    /// Returns `None` if [`MAX_ACTIVE_OPS`] operations are already running.
+    fn start<F, Fut>(&self, body: F) -> Option<u64>
     where
         F: FnOnce(Arc<Shared>, u64, Arc<Op>) -> Fut,
         Fut: Future<Output = Result<EventKind>> + Send + 'static,
@@ -195,7 +220,13 @@ impl Client {
             progress: Arc::new(Progress::default()),
             decision: Mutex::new(None),
         });
-        self.shared.ops.lock().unwrap().insert(id, op.clone());
+        {
+            let mut ops = self.shared.ops.lock().unwrap();
+            if ops.len() >= MAX_ACTIVE_OPS {
+                return None;
+            }
+            ops.insert(id, op.clone());
+        }
         let shared = self.shared.clone();
         let inner = self.rt.spawn(body(shared.clone(), id, op));
         let mut tasks = self.tasks.lock().unwrap();
@@ -214,14 +245,11 @@ impl Client {
                     },
                 };
                 shared.ops.lock().unwrap().remove(&id);
-                if is_send {
-                    shared.send_active.store(false, Ordering::Release);
-                }
                 shared.emit(id, terminal);
             },
             self.rt.handle(),
         );
-        id
+        Some(id)
     }
 }
 
@@ -267,6 +295,8 @@ pub extern "C" fn dindu_abi_version() -> u32 {
 
 /// Creates a client. `identity_path` may be null for the default location.
 /// `port` is the UDP port for incoming connections (0 = random).
+/// `use_relays`: use public relay servers for NAT traversal and as a fallback
+/// path; false means direct connections only and no third-party servers.
 ///
 /// # Safety
 /// `identity_path` must be null or a valid NUL-terminated UTF-8 string;
@@ -275,6 +305,7 @@ pub extern "C" fn dindu_abi_version() -> u32 {
 pub unsafe extern "C" fn dindu_client_new(
     identity_path: *const c_char,
     port: u16,
+    use_relays: bool,
     out: *mut *mut Client,
 ) -> i32 {
     guard(|| {
@@ -308,13 +339,16 @@ pub unsafe extern "C" fn dindu_client_new(
                 key,
                 net: NetConfig {
                     port,
+                    use_relays,
                     ..Default::default()
                 },
                 endpoint: OnceCell::new(),
+                server: OnceCell::new(),
                 events: Mutex::new(VecDeque::new()),
                 ops: Mutex::new(HashMap::new()),
                 next_op: AtomicU64::new(0),
-                send_active: AtomicBool::new(false),
+                upload: Arc::new(RateLimiter::new(0)),
+                download: Arc::new(RateLimiter::new(0)),
             }),
             tasks: Mutex::new(JoinSet::new()),
         };
@@ -439,6 +473,28 @@ pub unsafe extern "C" fn dindu_progress(
     })
 }
 
+/// Sets the client-wide upload and download limits in bytes per second
+/// (0 = unlimited). They apply to the combined traffic of all operations,
+/// including running ones. Non-zero values below 16 KiB/s are raised to 16 KiB/s.
+///
+/// # Safety
+/// `client` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dindu_set_rate_limits(
+    client: *const Client,
+    upload_bps: u64,
+    download_bps: u64,
+) -> i32 {
+    guard(|| {
+        let Some(c) = (unsafe { client.as_ref() }) else {
+            return DINDU_INVALID_ARG;
+        };
+        c.shared.upload.set_rate_bps(upload_bps);
+        c.shared.download.set_rate_bps(download_bps);
+        DINDU_OK
+    })
+}
+
 /// Requests cancellation. The operation still ends with exactly one terminal event.
 ///
 /// # Safety
@@ -480,6 +536,8 @@ pub unsafe extern "C" fn dindu_respond(client: *const Client, op: u64, accept: b
 
 /// Starts offering files. `paths_json` is a JSON array of absolute paths.
 /// Emits `ticket`, then `connected`/`attempt_rejected`, then a terminal event.
+/// Several invitations may be open at once; returns `DINDU_BUSY` only when
+/// [`MAX_ACTIVE_OPS`] operations are running.
 ///
 /// # Safety
 /// `client` valid; `paths_json` NUL-terminated UTF-8; `out_op` valid.
@@ -506,22 +564,19 @@ pub unsafe extern "C" fn dindu_send_start(
         if paths.is_empty() {
             return DINDU_INVALID_ARG;
         }
-        if c.shared
-            .send_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return DINDU_BUSY;
-        }
         let ttl = Duration::from_secs(expires_min as u64 * 60);
-        let id = c.start(true, move |shared, id, op| async move {
+        // Cancelling drops `run_send`, which withdraws the invitation and closes
+        // its connection (see `send::Server::serve`).
+        let Some(id) = c.start(move |shared, id, op| async move {
             let cancel = op.cancel.clone();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Cancelled.into()),
                 r = run_send(shared, id, op, paths, ttl) => r,
             }
-        });
+        }) else {
+            return DINDU_BUSY;
+        };
         unsafe { *out_op = id };
         DINDU_OK
     })
@@ -547,9 +602,14 @@ async fn run_send(
     let (files, total_bytes) = (share.manifest.file_count(), share.manifest.total_bytes()?);
     let skipped = share.skipped.len();
     let endpoint = shared.endpoint().await?;
+    let server = shared.server().await?;
+    // With relays: wait (bounded) so the invitation carries the relay and the
+    // public address it reports. Without one, direct addresses still work.
+    net::wait_online(endpoint, &shared.net).await;
     let ticket = Ticket::new(endpoint.addr(), ttl);
     let addresses: Vec<String> = ticket.addr.ip_addrs().map(|a| a.to_string()).collect();
-    if addresses.is_empty() {
+    let relay = ticket.addr.relay_urls().next().map(|r| r.to_string());
+    if addresses.is_empty() && relay.is_none() {
         bail!("no usable network address");
     }
     shared.emit(
@@ -557,6 +617,7 @@ async fn run_send(
         EventKind::Ticket {
             ticket: ticket.encode(),
             addresses,
+            relay,
             files,
             total_bytes,
             skipped,
@@ -573,6 +634,9 @@ async fn run_send(
                         peer: peer.fmt_short().to_string(),
                         path: path.to_string(),
                     },
+                    SendEvent::PathChanged { path } => EventKind::PathChanged {
+                        path: path.to_string(),
+                    },
                     SendEvent::Rejected { peer, reason } => EventKind::AttemptRejected {
                         peer: peer.fmt_short().to_string(),
                         reason: format!("{reason:?}"),
@@ -587,15 +651,17 @@ async fn run_send(
         })
     };
     let start = Instant::now();
-    let outcome = send::serve_once(
-        endpoint,
-        Arc::new(share),
-        &ticket,
-        SendOptions::default(),
-        op.progress.clone(),
-        Some(tx),
-    )
-    .await;
+    let outcome = server
+        .serve(
+            Arc::new(share),
+            &ticket,
+            SendOptions {
+                limiter: Some(shared.upload.clone()),
+            },
+            op.progress.clone(),
+            Some(tx),
+        )
+        .await;
     let _ = fwd.await; // all forwarded events precede the terminal one
     Ok(match outcome? {
         SendOutcome::Completed { peer } => EventKind::Completed {
@@ -614,6 +680,7 @@ async fn run_send(
 /// `conflict`: 0 = rename, 1 = skip, 2 = fail. `extra_addrs_json` may be null or a
 /// JSON array of `"ip:port"` strings to try in addition to the ticket's.
 /// Emits `offer` (answer with [`dindu_respond`]), then a terminal event.
+/// Returns `DINDU_BUSY` when [`MAX_ACTIVE_OPS`] operations are running.
 ///
 /// # Safety
 /// `client` valid; strings NUL-terminated UTF-8 (or null where allowed); `out_op` valid.
@@ -652,9 +719,11 @@ pub unsafe extern "C" fn dindu_receive_start(
             return DINDU_INVALID_ARG;
         }
         let (ticket, dest) = (ticket.to_owned(), PathBuf::from(dest));
-        let id = c.start(false, move |shared, id, op| {
+        let Some(id) = c.start(move |shared, id, op| {
             run_receive(shared, id, op, ticket, dest, conflict, extra)
-        });
+        }) else {
+            return DINDU_BUSY;
+        };
         unsafe { *out_op = id };
         DINDU_OK
     })
@@ -676,6 +745,22 @@ async fn run_receive(
     let endpoint = shared.endpoint().await?;
     let mut opts = ReceiveOptions::new(dest);
     opts.conflict = conflict;
+    opts.limiter = Some(shared.download.clone());
+    let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
+    opts.path_events = Some(path_tx);
+    let path_fwd = {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            while let Some(p) = path_rx.recv().await {
+                shared.emit(
+                    id,
+                    EventKind::PathChanged {
+                        path: p.to_string(),
+                    },
+                );
+            }
+        })
+    };
     let approve = {
         let (shared, op) = (shared.clone(), op.clone());
         async move |s: OfferSummary| -> bool {
@@ -694,7 +779,11 @@ async fn run_receive(
         op.cancel.clone(),
         approve,
     )
-    .await?;
+    .await;
+    // The watcher's sender is dropped with `opts` inside `receive`; drain the
+    // forwarder so every path event precedes the terminal one.
+    let _ = path_fwd.await;
+    let report = report?;
     Ok(if report.accepted {
         EventKind::Completed {
             peer: report.sender.fmt_short().to_string(),

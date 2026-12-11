@@ -19,7 +19,9 @@ Create an invitation on the sending PC, give the code to the recipient, and they
 see exactly what you are offering before anything is saved. Accept, and the files
 stream directly between the two PCs at the speed of your network.
 
-- Direct: files go PC to PC, never through our servers. We do not run any.
+- Direct: files go PC to PC, and work across home routers on different networks
+  too. We run no servers; public relay servers help PCs find each other and only
+  ever see encrypted data (you can turn them off).
 - Encrypted: QUIC with TLS 1.3, and the receiver checks the sender's identity.
 - Safe receiving: nothing is written until you accept, existing files are never
   overwritten, unsafe file names are refused, and received files are marked as
@@ -28,9 +30,8 @@ stream directly between the two PCs at the speed of your network.
 - Big and small: whole folders, many small files, and files larger than 4 GB.
 - Private: no account, no analytics, no ads.
 
-Current limitation: both PCs must be able to reach each other directly, for example
-on the same network or with a reachable public address. Connecting across
-different home networks (NAT traversal) is planned.
+Connections across the internet use NAT traversal with public relay servers as a
+fallback; the app shows whether each transfer is direct or relayed.
 
 ## What's new in this version
 First Store release.
@@ -42,6 +43,8 @@ First Store release.
 - Per-chunk integrity checks; incomplete files are never kept as finished
 - Never overwrites existing files
 - Live progress, speed and time left
+- Several transfers at once, each with its own progress
+- Optional upload and download speed limits
 - No account, no cloud, no telemetry
 
 ## Screenshots (1366x768, in store/screenshots)

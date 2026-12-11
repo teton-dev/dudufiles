@@ -89,9 +89,11 @@ Getting started
 Good to know
   - This build is not code-signed yet, so Windows SmartScreen may warn on first
     run ("More info" > "Run anyway").
-  - Connections are direct only in this version: both PCs must be on the same
-    network, or the sender must be reachable at its address. Connecting across
-    the internet through NAT or routers is not supported yet.
+  - Connecting across the internet works through home routers: public relay
+    servers (run by n0.computer) help the PCs find a direct path and forward
+    the encrypted transfer if none exists. Relays never see your files. The app
+    shows whether a transfer is direct or relayed; turn relays off with
+    "Direct only" in the connection settings (top right).
   - Everything is end-to-end encrypted (QUIC, TLS 1.3). The sender's identity is
     verified, every chunk is integrity-checked, received files are marked as
     downloaded from the internet, are never opened automatically, and never

@@ -13,6 +13,7 @@ use dindu_core::{
     manifest::{self, Entry, EntryKind, Manifest},
     net::{self, NetConfig},
     proto::{self, ClientMsg, ServerMsg},
+    rate::{MIN_RATE_BPS, RateLimiter},
     recv::{self, ReceiveOptions},
     send::{self, SendOptions, SendOutcome},
     ticket::Ticket,
@@ -290,17 +291,22 @@ async fn wrong_secret_rejected_and_revoked_after_limit() {
     let sender = p.sender.clone();
     let ticket = p.ticket.clone();
     let st = tokio::spawn(async move {
-        send::serve_once(
-            &sender,
-            lm,
-            &ticket,
-            SendOptions {
+        let server = send::Server::new(
+            sender,
+            send::ServerOptions {
                 max_bad_attempts: 3,
+                ..Default::default()
             },
-            Arc::new(Progress::default()),
-            None,
-        )
-        .await
+        );
+        server
+            .serve(
+                lm,
+                &ticket,
+                SendOptions::default(),
+                Arc::new(Progress::default()),
+                None,
+            )
+            .await
     });
     let mut forged = p.ticket.clone();
     forged.secret[0] ^= 0xff;
@@ -750,4 +756,456 @@ async fn file_larger_than_4gib() {
     let out = dest.join("big.img");
     assert_eq!(std::fs::metadata(&out).unwrap().len(), size);
     assert_eq!(hash_file(&src), hash_file(&out));
+}
+
+/// Receives `ticket` on `ep` into `dest`, approving the offer. Owns its inputs so
+/// it can be spawned.
+async fn receive_owned(
+    ep: Endpoint,
+    ticket: Ticket,
+    opts: ReceiveOptions,
+    progress: Arc<Progress>,
+    cancel: CancellationToken,
+) -> anyhow::Result<recv::ReceiveReport> {
+    recv::receive(&ep, &ticket, opts, progress, cancel, async |_| true).await
+}
+
+fn limiter(bps: u64) -> Option<Arc<RateLimiter>> {
+    Some(Arc::new(RateLimiter::new(bps)))
+}
+
+/// Several invitations on one endpoint are served at the same time, and a
+/// wrong secret in between does not disturb them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_invitations_on_one_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = pair(Duration::from_secs(60)).await;
+    let server = Arc::new(send::Server::new(p.sender.clone(), Default::default()));
+    let mut senders = Vec::new();
+    let mut tickets = Vec::new();
+    for i in 0..3u8 {
+        let src = tmp.path().join(format!("src{i}.bin"));
+        write_pattern(&src, 8 * 1024 * 1024 + i as u64, 20 + i);
+        let lm = Arc::new(manifest::build(&[src], 256 * 1024).unwrap());
+        let ticket = Ticket::new(loopback_addr(&p.sender), Duration::from_secs(60));
+        tickets.push(ticket.clone());
+        let server = server.clone();
+        senders.push(tokio::spawn(async move {
+            server
+                .serve(
+                    lm,
+                    &ticket,
+                    SendOptions::default(),
+                    Arc::new(Progress::default()),
+                    None,
+                )
+                .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut forged = tickets[0].clone();
+    forged.secret[0] ^= 0xff;
+    let bad = tokio::spawn(receive_owned(
+        p.receiver.clone(),
+        forged,
+        ReceiveOptions::new(tmp.path().join("bad")),
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+    ));
+    // Each receive from its own endpoint (separate devices), all at once.
+    let mut receivers = Vec::new();
+    let progresses: Vec<_> = (0..3).map(|_| Arc::new(Progress::default())).collect();
+    for (i, t) in tickets.iter().enumerate() {
+        let mut opts = ReceiveOptions::new(tmp.path().join(format!("d{i}")));
+        opts.limiter = limiter(8 << 20); // ~1 s each, so the transfers overlap
+        receivers.push(tokio::spawn(receive_owned(
+            endpoint().await,
+            t.clone(),
+            opts,
+            progresses[i].clone(),
+            CancellationToken::new(),
+        )));
+    }
+    // Prove overlap: at some point every transfer has moved data while none is done.
+    let mut overlapped = false;
+    for _ in 0..400 {
+        let started = progresses
+            .iter()
+            .all(|p| p.bytes.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        let any_done = receivers.iter().any(|h| h.is_finished());
+        if started && !any_done {
+            overlapped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(overlapped, "transfers did not run concurrently");
+
+    assert!(format!("{:#}", bad.await.unwrap().unwrap_err()).contains("BadSecret"));
+    for r in receivers {
+        r.await.unwrap().unwrap();
+    }
+    for (i, s) in senders.into_iter().enumerate() {
+        let outcome = tokio::time::timeout(Duration::from_secs(30), s)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Completed { .. }));
+        let name = format!("src{i}.bin");
+        assert_eq!(
+            hash_file(&tmp.path().join(&name)),
+            hash_file(&tmp.path().join(format!("d{i}")).join(&name))
+        );
+    }
+}
+
+/// While one receiver is being served, a second connection presenting the same
+/// invitation is refused as Busy; the first transfer is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_receiver_with_same_invitation_is_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 16 * 1024 * 1024, 31);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 256 * 1024).unwrap());
+    let st = {
+        let (ep, t) = (p.sender.clone(), p.ticket.clone());
+        // Slow the transfer (~2 s) so the second attempt surely overlaps it.
+        let opts = SendOptions {
+            limiter: limiter(8 << 20),
+        };
+        tokio::spawn(async move {
+            send::serve_once(&ep, lm, &t, opts, Arc::new(Progress::default()), None).await
+        })
+    };
+    let first_progress = Arc::new(Progress::default());
+    let first = tokio::spawn(receive_owned(
+        p.receiver.clone(),
+        p.ticket.clone(),
+        ReceiveOptions::new(tmp.path().join("d1")),
+        first_progress.clone(),
+        CancellationToken::new(),
+    ));
+    while first_progress
+        .bytes
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = receive_owned(
+        endpoint().await,
+        p.ticket.clone(),
+        ReceiveOptions::new(tmp.path().join("d2")),
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(format!("{:#}", second.unwrap_err()).contains("Busy"));
+    assert!(!tmp.path().join("d2").exists());
+    assert!(
+        !first.is_finished(),
+        "first transfer ended before the Busy check; test proves nothing"
+    );
+    first.await.unwrap().unwrap();
+    assert!(matches!(
+        st.await.unwrap().unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        hash_file(&src),
+        hash_file(&tmp.path().join("d1").join("a.bin"))
+    );
+}
+
+/// With no invitation open, the sender refuses connections outright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_open_invitation_refuses_connections() {
+    let p = pair(Duration::from_secs(60)).await;
+    let _server = send::Server::new(p.sender.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(20),
+        receive_owned(
+            p.receiver.clone(),
+            p.ticket.clone(),
+            ReceiveOptions::new(tmp.path().join("d")),
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("refusal must be prompt");
+    assert!(r.is_err());
+    assert!(!tmp.path().join("d").exists());
+}
+
+async fn limited_transfer(sender_side: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    // Larger than the 32 MiB QUIC receive window, so a receiver-side limit
+    // cannot be hidden by buffering.
+    let size = 48 * 1024 * 1024u64;
+    write_pattern(&src, size, 41);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 1024 * 1024).unwrap());
+    let rate = 16u64 << 20; // 16 MiB/s → ~3 s
+    let sopts = SendOptions {
+        limiter: if sender_side { limiter(rate) } else { None },
+    };
+    let mut ropts = ReceiveOptions::new(tmp.path().join("d"));
+    if !sender_side {
+        ropts.limiter = limiter(rate);
+    }
+    let started = std::time::Instant::now();
+    let s = send::serve_once(
+        &p.sender,
+        lm,
+        &p.ticket,
+        sopts,
+        Arc::new(Progress::default()),
+        None,
+    );
+    let r = receive_owned(
+        p.receiver.clone(),
+        p.ticket.clone(),
+        ropts,
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+    );
+    let (s, r) = tokio::join!(s, r);
+    s.unwrap();
+    r.unwrap();
+    let secs = started.elapsed().as_secs_f64();
+    assert!(secs >= 2.6, "48 MiB at 16 MiB/s finished in {secs:.2}s");
+    assert!(secs < 20.0, "too slow: {secs:.2}s");
+    assert_eq!(
+        hash_file(&src),
+        hash_file(&tmp.path().join("d").join("a.bin"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_side_limit_is_enforced() {
+    limited_transfer(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receiver_side_limit_is_enforced() {
+    limited_transfer(false).await;
+}
+
+/// Cancelling a throttled receive returns promptly (limiter waits are not
+/// uncancellable sleeps) and leaves no partial files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_throttled_receive_is_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 64 * 1024 * 1024, 51);
+    let dest = tmp.path().join("d");
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 1024 * 1024).unwrap());
+    let st = {
+        let (ep, t) = (p.sender.clone(), p.ticket.clone());
+        tokio::spawn(async move {
+            send::serve_once(
+                &ep,
+                lm,
+                &t,
+                SendOptions::default(),
+                Arc::new(Progress::default()),
+                None,
+            )
+            .await
+        })
+    };
+    let mut opts = ReceiveOptions::new(&dest);
+    // The minimum rate: with 4 streams each slice waits seconds.
+    opts.limiter = limiter(MIN_RATE_BPS);
+    let progress = Arc::new(Progress::default());
+    let cancel = CancellationToken::new();
+    let watcher = {
+        let (pr, c) = (progress.clone(), cancel.clone());
+        tokio::spawn(async move {
+            // Totals are set once the offer is accepted; at 16 KiB/s the first
+            // 1 MiB chunk would take a minute, so cancel while slices are waiting.
+            while pr.total_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            c.cancel();
+            std::time::Instant::now()
+        })
+    };
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        recv::receive(&p.receiver, &p.ticket, opts, progress, cancel, async |_| {
+            true
+        }),
+    )
+    .await
+    .expect("throttled receive must not hang");
+    let cancelled_at = watcher.await.unwrap();
+    assert!(r.unwrap_err().is::<dindu_core::Cancelled>());
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(3),
+        "cancel took {:?}",
+        cancelled_at.elapsed()
+    );
+    assert!(no_part_files(&dest));
+    st.abort();
+}
+
+/// Reaching the bad-secret limit while a transfer is running revokes nothing that
+/// is in use: the running transfer completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_secrets_do_not_interrupt_a_running_transfer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 16 * 1024 * 1024, 61);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 256 * 1024).unwrap());
+    let st = {
+        let (ep, t) = (p.sender.clone(), p.ticket.clone());
+        tokio::spawn(async move {
+            let server = send::Server::new(
+                ep,
+                send::ServerOptions {
+                    max_bad_attempts: 2,
+                    ..Default::default()
+                },
+            );
+            // ~2 s, so the bad attempts land mid-transfer.
+            let opts = SendOptions {
+                limiter: limiter(8 << 20),
+            };
+            server
+                .serve(lm, &t, opts, Arc::new(Progress::default()), None)
+                .await
+        })
+    };
+    let progress = Arc::new(Progress::default());
+    let good = tokio::spawn(receive_owned(
+        p.receiver.clone(),
+        p.ticket.clone(),
+        ReceiveOptions::new(tmp.path().join("d")),
+        progress.clone(),
+        CancellationToken::new(),
+    ));
+    while progress.bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut forged = p.ticket.clone();
+    forged.secret[0] ^= 0xff;
+    for _ in 0..3 {
+        let r = receive_owned(
+            endpoint().await,
+            forged.clone(),
+            ReceiveOptions::new(tmp.path().join("bad")),
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("BadSecret"));
+    }
+    assert!(
+        !good.is_finished(),
+        "transfer ended before the bad attempts; test proves nothing"
+    );
+    good.await.unwrap().unwrap();
+    assert!(matches!(
+        st.await.unwrap().unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        hash_file(&src),
+        hash_file(&tmp.path().join("d").join("a.bin"))
+    );
+}
+
+/// Through n0's public relay: the ticket carries only the relay URL (no IP
+/// addresses), so the connection must start relayed. Needs internet access:
+/// `cargo test -p dindu-core --test transfer via_public_relay -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn transfer_via_public_relay() {
+    let cfg = NetConfig {
+        use_relays: true,
+        ..Default::default()
+    };
+    let sender = net::bind(SecretKey::generate(), &cfg).await.unwrap();
+    let receiver = net::bind(SecretKey::generate(), &cfg).await.unwrap();
+    assert!(net::wait_online(&sender, &cfg).await, "relay unreachable");
+    assert!(net::wait_online(&receiver, &cfg).await, "relay unreachable");
+    let full = sender.addr();
+    let relay = full
+        .relay_urls()
+        .next()
+        .expect("ticket address has a relay")
+        .clone();
+    let mut ticket = Ticket::new(full.clone(), Duration::from_secs(120));
+    ticket.addr = EndpointAddr::new(full.id).with_relay_url(relay.clone());
+    assert_eq!(ticket.addr.ip_addrs().count(), 0);
+    // The ticket still fits comfortably in the size limit.
+    assert!(Ticket::decode(&ticket.encode()).is_ok());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 4 * 1024 * 1024, 71);
+    let lm = Arc::new(manifest::build(std::slice::from_ref(&src), 256 * 1024).unwrap());
+    let st = {
+        let (ep, t) = (sender.clone(), ticket.clone());
+        tokio::spawn(async move {
+            send::serve_once(
+                &ep,
+                lm,
+                &t,
+                SendOptions::default(),
+                Arc::new(Progress::default()),
+                None,
+            )
+            .await
+        })
+    };
+    let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = ReceiveOptions::new(tmp.path().join("d"));
+    opts.path_events = Some(path_tx);
+    let first_path = Arc::new(std::sync::Mutex::new(None));
+    let report = {
+        let fp = first_path.clone();
+        recv::receive(
+            &receiver,
+            &ticket,
+            opts,
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+            async move |s| {
+                *fp.lock().unwrap() = Some(s.path);
+                // Give hole punching a moment so the upgrade is observable.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                true
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let mut changes = Vec::new();
+    while let Ok(p) = path_rx.try_recv() {
+        changes.push(p);
+    }
+    eprintln!(
+        "relay {relay}: first path {:?}, changes {changes:?}, final {:?}",
+        first_path.lock().unwrap(),
+        report.path
+    );
+    assert!(matches!(
+        st.await.unwrap().unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        hash_file(&src),
+        hash_file(&tmp.path().join("d").join("a.bin"))
+    );
 }

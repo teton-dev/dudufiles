@@ -1,85 +1,39 @@
 <UserControl
     x:Class="Dindufiles.App.Views.ReceiveView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:controls="using:Dindufiles.App.Controls"
-    xmlns:views="using:Dindufiles.App.Views">
-    <StackPanel Spacing="16">
-
-        <!-- 1. Enter invitation -->
-        <StackPanel x:Name="ConnectPanel" Spacing="12">
-            <TextBox x:Name="TicketInput" Header="Invitation" PlaceholderText="Paste the invitation you received (starts with dindu1)"
-                     TextWrapping="Wrap" AcceptsReturn="False" FontFamily="Consolas" MinHeight="64"
-                     TextChanged="OnTicketChanged" />
-            <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBox x:Name="DestBox" Header="Save to" IsReadOnly="True" />
-                <Button Grid.Column="1" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowse"
-                        AutomationProperties.Name="Choose destination folder" />
-            </Grid>
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="If a file already exists" VerticalAlignment="Center" />
-                <ComboBox x:Name="ConflictBox" Grid.Column="1" SelectedIndex="0" MinWidth="200"
-                          AutomationProperties.Name="If a file already exists">
-                    <ComboBoxItem Content="Keep both (rename new)" Tag="Rename" />
-                    <ComboBoxItem Content="Skip the new file" Tag="Skip" />
-                    <ComboBoxItem Content="Stop the transfer" Tag="Fail" />
-                </ComboBox>
-                <Button x:Name="ConnectButton" Grid.Column="2" Style="{StaticResource AccentButtonStyle}"
-                        Content="Connect" Click="OnConnect" IsEnabled="False" />
-            </Grid>
-        </StackPanel>
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Enter an invitation. Each connection becomes its own card in the
+         transfer list (offer review happens there), and this form resets. -->
+    <StackPanel Spacing="12">
+        <TextBox x:Name="TicketInput" Header="Invitation" PlaceholderText="Paste the invitation you received (starts with dindu1)"
+                 TextWrapping="Wrap" AcceptsReturn="False" FontFamily="Consolas" MinHeight="64"
+                 TextChanged="OnTicketChanged" />
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="DestBox" Header="Save to" IsReadOnly="True" />
+            <Button Grid.Column="1" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowse"
+                    AutomationProperties.Name="Choose destination folder" />
+        </Grid>
+        <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="If a file already exists" VerticalAlignment="Center" />
+            <ComboBox x:Name="ConflictBox" Grid.Column="1" SelectedIndex="0" MinWidth="200"
+                      AutomationProperties.Name="If a file already exists">
+                <ComboBoxItem Content="Keep both (rename new)" Tag="Rename" />
+                <ComboBoxItem Content="Skip the new file" Tag="Skip" />
+                <ComboBoxItem Content="Stop the transfer" Tag="Fail" />
+            </ComboBox>
+            <Button x:Name="ConnectButton" Grid.Column="2" Style="{StaticResource AccentButtonStyle}"
+                    Content="Connect" Click="OnConnect" IsEnabled="False" />
+        </Grid>
 
         <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="True" />
-
-        <!-- 2. Review offer -->
-        <Border x:Name="OfferCard" Style="{StaticResource CardStyle}" Visibility="Collapsed">
-            <StackPanel Spacing="10">
-                <TextBlock Text="Incoming files" Style="{StaticResource SubtitleTextBlockStyle}" />
-                <TextBlock x:Name="OfferFrom" TextWrapping="Wrap" />
-                <TextBlock x:Name="OfferSize" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <ListView x:Name="OfferList" SelectionMode="None" MaxHeight="220"
-                          AutomationProperties.Name="Offered files">
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="views:OfferRow">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <!-- Wrap, never trim: trimming could hide a real extension
-                                     ("invoice.pdf      .exe" shown as "invoice.pdf…"). -->
-                                <TextBlock Text="{x:Bind Path}" TextWrapping="Wrap" />
-                                <TextBlock Grid.Column="1" Text="{x:Bind SizeText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-                <TextBlock x:Name="OfferMore" Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <TextBlock Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           Text="Received files are marked as downloaded from the internet, are never opened automatically, and never replace existing files." />
-                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                    <Button Content="Decline" Click="OnDecline" />
-                    <Button Content="Accept and save" Style="{StaticResource AccentButtonStyle}" Click="OnAccept" />
-                </StackPanel>
-            </StackPanel>
-        </Border>
-
-        <!-- 3. Progress -->
-        <controls:TransferProgressView x:Name="Progress" Visibility="Collapsed" CancelRequested="OnCancel" />
-
-        <StackPanel x:Name="DonePanel" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
-            <Button x:Name="OpenFolderButton" Content="Open folder" Click="OnOpenFolder" />
-            <Button Content="Receive something else" Click="OnNewTransfer" />
-        </StackPanel>
     </StackPanel>
 </UserControl>

@@ -14,6 +14,7 @@ use dindu_core::{
     fsutil::ConflictPolicy,
     identity, manifest,
     net::{self, NetConfig},
+    rate::{self, RateLimiter},
     recv::{self, OfferSummary, ReceiveOptions},
     send::{self, SendEvent, SendOptions, SendOutcome},
     ticket::Ticket,
@@ -29,6 +30,10 @@ struct Cli {
     /// Identity file (default: %APPDATA%\Dindufiles\identity.key)
     #[arg(long, global = true)]
     identity: Option<PathBuf>,
+    /// Never use relay servers: no NAT traversal, and no third-party servers are
+    /// contacted. Peers must be able to reach each other's IP addresses directly.
+    #[arg(long, global = true)]
+    direct_only: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -50,6 +55,10 @@ enum Cmd {
         /// Chunk size in KiB (64..=16384).
         #[arg(long, default_value_t = 1024)]
         chunk_kib: u32,
+        /// Upload limit in bytes per second, with optional K, M or G suffix
+        /// (binary: 1M = 1 MiB/s). 0 = unlimited.
+        #[arg(long, value_parser = parse_rate, default_value = "0")]
+        limit: u64,
     },
     /// Receive using an invitation ticket.
     Receive {
@@ -73,6 +82,10 @@ enum Cmd {
         /// forwarded port. The sender's identity from the ticket is still verified.
         #[arg(long = "addr")]
         addrs: Vec<std::net::SocketAddr>,
+        /// Download limit in bytes per second, with optional K, M or G suffix
+        /// (binary: 1M = 1 MiB/s). 0 = unlimited.
+        #[arg(long, value_parser = parse_rate, default_value = "0")]
+        limit: u64,
     },
     /// Loopback benchmark: send a file to this machine over real QUIC.
     Bench {
@@ -117,6 +130,7 @@ fn load_identity(path: Option<PathBuf>) -> Result<SecretKey> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    let use_relays = !cli.direct_only;
     match cli.cmd {
         Cmd::Id => {
             println!("{}", load_identity(cli.identity)?.public());
@@ -127,6 +141,7 @@ async fn run(cli: Cli) -> Result<()> {
             port,
             expires_min,
             chunk_kib,
+            limit,
         } => {
             send_cmd(
                 load_identity(cli.identity)?,
@@ -134,6 +149,8 @@ async fn run(cli: Cli) -> Result<()> {
                 port,
                 expires_min,
                 chunk_kib,
+                limiter(limit),
+                use_relays,
             )
             .await
         }
@@ -145,6 +162,7 @@ async fn run(cli: Cli) -> Result<()> {
             streams,
             no_mtime,
             addrs,
+            limit,
         } => {
             let mut ticket = Ticket::decode(&ticket)?;
             for a in addrs {
@@ -154,7 +172,8 @@ async fn run(cli: Cli) -> Result<()> {
             opts.conflict = on_conflict;
             opts.streams = streams;
             opts.keep_mtime = !no_mtime;
-            receive_cmd(load_identity(cli.identity)?, ticket, opts, yes).await
+            opts.limiter = limiter(limit);
+            receive_cmd(load_identity(cli.identity)?, ticket, opts, yes, use_relays).await
         }
         Cmd::Bench {
             path,
@@ -165,6 +184,43 @@ async fn run(cli: Cli) -> Result<()> {
             batch,
         } => bench_cmd(path, size_mib, dir, streams, chunk_kib, batch).await,
     }
+}
+
+/// Parses "0", "250K", "10M", "1.5G" (binary multiples) into bytes per second.
+fn parse_rate(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => {
+            let m = match c.to_ascii_uppercase() {
+                'K' => 1u64 << 10,
+                'M' => 1 << 20,
+                'G' => 1 << 30,
+                _ => return Err(format!("unknown unit '{c}' (use K, M or G)")),
+            };
+            (&s[..i], m)
+        }
+        _ => (s, 1),
+    };
+    let v: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a rate: '{s}'"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("not a rate: '{s}'"));
+    }
+    let bps = (v * mult as f64).round();
+    if bps > u64::MAX as f64 {
+        return Err("rate too large".into());
+    }
+    let bps = bps as u64;
+    if bps != 0 && bps < rate::MIN_RATE_BPS {
+        return Err(format!("minimum limit is {}K", rate::MIN_RATE_BPS / 1024));
+    }
+    Ok(bps)
+}
+
+fn limiter(bps: u64) -> Option<Arc<RateLimiter>> {
+    (bps > 0).then(|| Arc::new(RateLimiter::new(bps)))
 }
 
 fn chunk_bytes(kib: u32) -> Result<u32> {
@@ -181,6 +237,8 @@ async fn send_cmd(
     port: u16,
     expires_min: u64,
     chunk_kib: u32,
+    limiter: Option<Arc<RateLimiter>>,
+    use_relays: bool,
 ) -> Result<()> {
     let share = manifest::build(&paths, chunk_bytes(chunk_kib)?)?;
     for (p, why) in &share.skipped {
@@ -190,16 +248,17 @@ async fn send_cmd(
         bail!("nothing to send");
     }
     let total = share.manifest.total_bytes()?;
-    let endpoint = net::bind(
-        key,
-        &NetConfig {
-            port,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let cfg = NetConfig {
+        port,
+        use_relays,
+        ..Default::default()
+    };
+    let endpoint = net::bind(key, &cfg).await?;
+    // With relays: wait for the home relay so the invitation includes it and the
+    // public address it reports.
+    let relayed = net::wait_online(&endpoint, &cfg).await;
     let ticket = Ticket::new(endpoint.addr(), Duration::from_secs(expires_min * 60));
-    if ticket.addr.ip_addrs().next().is_none() {
+    if ticket.addr.ip_addrs().next().is_none() && ticket.addr.relay_urls().next().is_none() {
         bail!("no usable network address found");
     }
     eprintln!(
@@ -217,6 +276,13 @@ async fn send_cmd(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    match ticket.addr.relay_urls().next() {
+        Some(r) => eprintln!("Relay for NAT traversal: {r}"),
+        None if use_relays && !relayed => {
+            eprintln!("Relay server unreachable: only direct connections will work.")
+        }
+        None => eprintln!("Direct connections only (no relay)."),
+    }
     eprintln!("Share this one-time invitation (valid {expires_min} min):\n");
     println!("{ticket}");
     eprintln!();
@@ -229,6 +295,7 @@ async fn send_cmd(
                 SendEvent::Connected { peer, path } => {
                     eprintln!("Peer {} connected, {path}", peer.fmt_short())
                 }
+                SendEvent::PathChanged { path } => eprintln!("Connection now {path}"),
                 SendEvent::Rejected { peer, reason } => {
                     eprintln!("Rejected {}: {reason:?}", peer.fmt_short())
                 }
@@ -241,7 +308,7 @@ async fn send_cmd(
     });
     let ticker = spawn_progress(progress.clone(), "sent");
     let res = tokio::select! {
-        r = send::serve_once(&endpoint, Arc::new(share), &ticket, SendOptions::default(), progress.clone(), Some(tx)) => r,
+        r = send::serve_once(&endpoint, Arc::new(share), &ticket, SendOptions { limiter }, progress.clone(), Some(tx)) => r,
         _ = tokio::signal::ctrl_c() => bail!("cancelled"),
     };
     ticker.abort();
@@ -259,10 +326,22 @@ async fn send_cmd(
 async fn receive_cmd(
     key: SecretKey,
     ticket: Ticket,
-    opts: ReceiveOptions,
+    mut opts: ReceiveOptions,
     yes: bool,
+    use_relays: bool,
 ) -> Result<()> {
-    let endpoint = net::bind(key, &NetConfig::default()).await?;
+    let cfg = NetConfig {
+        use_relays,
+        ..Default::default()
+    };
+    let endpoint = net::bind(key, &cfg).await?;
+    let (path_tx, mut path_rx) = tokio::sync::mpsc::unbounded_channel();
+    opts.path_events = Some(path_tx);
+    let paths = tokio::spawn(async move {
+        while let Some(p) = path_rx.recv().await {
+            eprintln!("\nConnection now {p}");
+        }
+    });
     let progress = Arc::new(Progress::default());
     let dest = opts.dest.clone();
     let ticker = spawn_progress(progress.clone(), "received");
@@ -305,6 +384,7 @@ async fn receive_cmd(
     };
     let res = recv::receive(&endpoint, &ticket, opts, progress, cancel, approve).await;
     ctrl_c.abort();
+    paths.abort();
     ticker.abort();
     endpoint.close().await;
     let report = res?;
@@ -479,4 +559,21 @@ fn generate_random(p: &std::path::Path, len: u64) -> Result<()> {
     }
     f.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rate;
+
+    #[test]
+    fn rates_parse_with_binary_units() {
+        assert_eq!(parse_rate("0"), Ok(0));
+        assert_eq!(parse_rate("16K"), Ok(16 * 1024));
+        assert_eq!(parse_rate("10m"), Ok(10 << 20));
+        assert_eq!(parse_rate("1.5G"), Ok(3 << 29));
+        assert_eq!(parse_rate("65536"), Ok(65536));
+        for bad in ["", "-1M", "1T", "abc", "1K", "NaN"] {
+            assert!(parse_rate(bad).is_err(), "{bad}");
+        }
+    }
 }

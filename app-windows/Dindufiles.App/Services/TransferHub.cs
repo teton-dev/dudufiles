@@ -28,7 +28,9 @@ public sealed class TransferHub : IDisposable
         _timer.Start();
     }
 
-    public static TransferHub Create(DispatcherQueue dispatcher) => new(DinduClient.Create(), dispatcher);
+    /// <param name="useRelays">Fixed for the client's lifetime (the endpoint binds once).</param>
+    public static TransferHub Create(DispatcherQueue dispatcher, bool useRelays) =>
+        new(DinduClient.Create(useRelays: useRelays), dispatcher);
 
     public string DeviceId => _client.DeviceId;
 
@@ -51,6 +53,10 @@ public sealed class TransferHub : IDisposable
     public bool Respond(ulong op, bool accept) => _client.Respond(op, accept);
 
     public bool Cancel(ulong op) => _client.Cancel(op);
+
+    /// <inheritdoc cref="DinduClient.SetRateLimits"/>
+    public void SetRateLimits(ulong uploadBytesPerSecond, ulong downloadBytesPerSecond) =>
+        _client.SetRateLimits(uploadBytesPerSecond, downloadBytesPerSecond);
 
     private void Pump()
     {

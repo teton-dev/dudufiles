@@ -6,6 +6,7 @@ pub mod identity;
 pub mod manifest;
 pub mod net;
 pub mod proto;
+pub mod rate;
 pub mod recv;
 pub mod sanitize;
 pub mod send;

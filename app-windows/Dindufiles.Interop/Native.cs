@@ -6,7 +6,7 @@ namespace Dindufiles.Interop;
 internal static partial class Native
 {
     private const string Lib = "dindu_ffi";
-    public const uint ExpectedAbiVersion = 1;
+    public const uint ExpectedAbiVersion = 3;
 
     public const int Ok = 0;
     public const int NoEvent = 1;
@@ -30,7 +30,7 @@ internal static partial class Native
     public static partial uint dindu_abi_version();
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    public static partial int dindu_client_new(string? identityPath, ushort port, out nint client);
+    public static partial int dindu_client_new(string? identityPath, ushort port, [MarshalAs(UnmanagedType.U1)] bool useRelays, out nint client);
 
     [LibraryImport(Lib)]
     public static partial void dindu_client_free(nint client);
@@ -46,6 +46,9 @@ internal static partial class Native
 
     [LibraryImport(Lib)]
     public static partial int dindu_cancel(ClientHandle client, ulong op);
+
+    [LibraryImport(Lib)]
+    public static partial int dindu_set_rate_limits(ClientHandle client, ulong uploadBps, ulong downloadBps);
 
     [LibraryImport(Lib)]
     public static partial int dindu_respond(ClientHandle client, ulong op, [MarshalAs(UnmanagedType.U1)] bool accept);

@@ -20,7 +20,7 @@ public readonly record struct TransferProgress(ulong Bytes, ulong TotalBytes, ul
 public sealed record OfferEntry(string Path, bool Dir, ulong Size);
 
 /// <summary>
-/// One event from the core. <see cref="Kind"/> is one of: ticket, connected,
+/// One event from the core. <see cref="Kind"/> is one of: ticket, connected, path_changed,
 /// attempt_rejected, connection_lost, offer, completed, declined, cancelled, failed. Fields not
 /// used by a kind are null. Ticket events contain the invitation secret: never log them.
 /// </summary>
@@ -30,6 +30,8 @@ public sealed record DinduEvent
     public string Kind { get; init; } = "";
     public string? Ticket { get; init; }
     public string[]? Addresses { get; init; }
+    /// <summary>Relay server in the invitation (ticket events), if relays are enabled and reachable.</summary>
+    public string? Relay { get; init; }
     public ulong? Files { get; init; }
     public ulong? TotalBytes { get; init; }
     public ulong? Bytes { get; init; }
@@ -76,12 +78,16 @@ public sealed class DinduClient : IDisposable
 
     /// <param name="identityPath">Identity file; null for %APPDATA%\Dindufiles\identity.key.</param>
     /// <param name="port">UDP port for incoming connections (0 = random).</param>
-    public static DinduClient Create(string? identityPath = null, ushort port = 0)
+    /// <param name="useRelays">
+    /// Use public relay servers for NAT traversal (connections across the internet) and as a
+    /// fallback path. False: direct connections only, and no third-party servers are contacted.
+    /// </param>
+    public static DinduClient Create(string? identityPath = null, ushort port = 0, bool useRelays = false)
     {
         uint abi = Native.dindu_abi_version();
         if (abi != Native.ExpectedAbiVersion)
             throw new DinduException($"dindu_ffi ABI {abi} does not match expected {Native.ExpectedAbiVersion}", Native.Internal);
-        Check(Native.dindu_client_new(identityPath, port, out nint h), "create client");
+        Check(Native.dindu_client_new(identityPath, port, useRelays, out nint h), "create client");
         return new DinduClient(new ClientHandle(h));
     }
 
@@ -104,6 +110,14 @@ public sealed class DinduClient : IDisposable
 
     /// <returns>False if the operation already finished.</returns>
     public bool Cancel(ulong op) => Native.dindu_cancel(_handle, op) == Native.Ok;
+
+    /// <summary>
+    /// Caps the combined upload and download rate of all operations, including
+    /// running ones, in bytes per second (0 = unlimited; non-zero values below
+    /// 16 KiB/s are raised to 16 KiB/s).
+    /// </summary>
+    public void SetRateLimits(ulong uploadBytesPerSecond, ulong downloadBytesPerSecond) =>
+        Check(Native.dindu_set_rate_limits(_handle, uploadBytesPerSecond, downloadBytesPerSecond), "set speed limits");
 
     public bool TryGetProgress(ulong op, out TransferProgress progress)
     {
@@ -152,7 +166,7 @@ public sealed class DinduClient : IDisposable
         {
             Native.InvalidArg => "invalid argument",
             Native.NotFound => "not found",
-            Native.Busy => "another invitation is already active",
+            Native.Busy => "too many transfers are running; wait for one to finish",
             Native.Io => "could not read or create the device identity",
             Native.Internal => "internal error",
             _ => $"error {rc}",

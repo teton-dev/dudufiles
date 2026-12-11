@@ -1,0 +1,90 @@
+<UserControl
+    x:Class="Dindufiles.App.Controls.TransferCard"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Dindufiles.App.Controls">
+    <Border Style="{StaticResource CardStyle}">
+        <StackPanel Spacing="12">
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <FontIcon x:Name="DirectionIcon" FontSize="18" VerticalAlignment="Center"
+                          Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <TextBlock x:Name="TitleText" Grid.Column="1" Style="{StaticResource SubtitleTextBlockStyle}"
+                           TextWrapping="Wrap" VerticalAlignment="Center" />
+                <Button x:Name="DismissButton" Grid.Column="2" Visibility="Collapsed" Click="OnDismiss"
+                        Padding="6" Background="Transparent" BorderThickness="0"
+                        ToolTipService.ToolTip="Remove from list"
+                        AutomationProperties.Name="Remove from list">
+                    <FontIcon Glyph="&#xE711;" FontSize="12" />
+                </Button>
+            </Grid>
+
+            <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
+
+            <!-- Send: the invitation to share -->
+            <StackPanel x:Name="InvitationPanel" Spacing="8" Visibility="Collapsed">
+                <TextBlock Text="Send this invitation to the recipient" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TicketBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas"
+                             AutomationProperties.Name="Invitation" />
+                    <Button Grid.Column="1" VerticalAlignment="Top" Click="OnCopyTicket"
+                            AutomationProperties.Name="Copy invitation">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE8C8;" FontSize="14" /><TextBlock x:Name="CopyText" Text="Copy" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <TextBlock Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           Text="Anyone with this invitation can request these files once, until it expires. Share it over a channel you trust. You will see who connects." />
+                <TextBlock x:Name="AddressesText" Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+
+            <!-- Receive: review the offer -->
+            <StackPanel x:Name="OfferPanel" Spacing="8" Visibility="Collapsed">
+                <TextBlock x:Name="OfferFrom" TextWrapping="Wrap" />
+                <TextBlock x:Name="OfferSize" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <ListView x:Name="OfferList" SelectionMode="None" MaxHeight="220"
+                          AutomationProperties.Name="Offered files">
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="controls:OfferRow">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <!-- Wrap, never trim: trimming could hide a real extension
+                                     ("invoice.pdf      .exe" shown as "invoice.pdf…"). -->
+                                <TextBlock Text="{x:Bind Path}" TextWrapping="Wrap" />
+                                <TextBlock Grid.Column="1" Text="{x:Bind SizeText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+                <TextBlock x:Name="OfferMore" Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="OfferDest" Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           Text="Received files are marked as downloaded from the internet, are never opened automatically, and never replace existing files." />
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                    <Button Content="Decline" Click="OnDecline" />
+                    <Button Content="Accept and save" Style="{StaticResource AccentButtonStyle}" Click="OnAccept" />
+                </StackPanel>
+            </StackPanel>
+
+            <controls:TransferProgressView x:Name="Progress" CancelRequested="OnCancel" />
+
+            <Button x:Name="OpenFolderButton" Content="Open folder" Click="OnOpenFolder" Visibility="Collapsed" />
+        </StackPanel>
+    </Border>
+</UserControl>

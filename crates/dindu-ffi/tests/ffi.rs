@@ -21,7 +21,7 @@ fn client(dir: &Path, name: &str) -> C {
     let id = CString::new(dir.join(format!("{name}.key")).to_str().unwrap()).unwrap();
     let mut c = ptr::null_mut();
     assert_eq!(
-        unsafe { dindu_client_new(id.as_ptr(), 0, &mut c) },
+        unsafe { dindu_client_new(id.as_ptr(), 0, false, &mut c) },
         DINDU_OK
     );
     C(c)
@@ -65,6 +65,15 @@ fn wait_for(c: &C, op: u64, kind: &str, seen: &mut Vec<Value>) -> Value {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Like [`wait_for`], but also matches an event that was already collected
+/// (events of concurrent operations arrive in any order).
+fn wait_seen(c: &C, op: u64, kind: &str, seen: &mut Vec<Value>) -> Value {
+    if let Some(e) = seen.iter().find(|e| e["op"] == op && e["kind"] == kind) {
+        return e.clone();
+    }
+    wait_for(c, op, kind, seen)
 }
 
 fn terminal_count(events: &[Value], op: u64) -> usize {
@@ -146,7 +155,7 @@ fn invalid_arguments_are_rejected_not_crashing() {
     let mut op = 0;
     unsafe {
         assert_eq!(
-            dindu_client_new(ptr::null(), 0, ptr::null_mut()),
+            dindu_client_new(ptr::null(), 0, false, ptr::null_mut()),
             DINDU_INVALID_ARG
         );
         assert_eq!(
@@ -212,8 +221,6 @@ fn full_transfer_through_the_abi() {
     let (a, b) = (client(tmp.path(), "a"), client(tmp.path(), "b"));
 
     let send_op = start_send(&a, &[&src]).unwrap();
-    // Only one invitation at a time per client.
-    assert_eq!(start_send(&a, &[&src]), Err(DINDU_BUSY));
     let (mut sa, mut sb) = (Vec::new(), Vec::new());
     let t = wait_for(&a, send_op, "ticket", &mut sa);
     assert_eq!(t["files"], 2);
@@ -257,7 +264,7 @@ fn full_transfer_through_the_abi() {
         3 * 1024 * 1024 + 5
     );
 
-    // The send slot is free again after completion.
+    // A finished operation leaves nothing behind that blocks a new one.
     let again = start_send(&a, &[&src]).unwrap();
     assert_eq!(unsafe { dindu_cancel(a.0, again) }, DINDU_OK);
     wait_for(&a, again, "cancelled", &mut sa);
@@ -300,4 +307,158 @@ fn decline_and_cancel_while_offer_pending() {
     drain(&b, &mut sb);
     assert_eq!(terminal_count(&sb, r), 1);
     assert!(!tmp.path().join("in2").exists());
+}
+
+/// Two invitations from one client are received concurrently by another client
+/// (each receive running at the same time), under a client-wide download limit.
+#[test]
+fn concurrent_sends_and_receives_with_rate_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let size = 6 * 1024 * 1024usize;
+    let files: Vec<_> = (0..2)
+        .map(|i| {
+            let f = tmp.path().join(format!("f{i}.bin"));
+            std::fs::write(&f, vec![i as u8 + 1; size]).unwrap();
+            f
+        })
+        .collect();
+    let (a, b) = (client(tmp.path(), "a"), client(tmp.path(), "b"));
+    // 6 MiB/s for both receives combined: 12 MiB takes about 2 s.
+    assert_eq!(unsafe { dindu_set_rate_limits(b.0, 0, 6 << 20) }, DINDU_OK);
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+
+    let sends: Vec<u64> = files
+        .iter()
+        .map(|f| start_send(&a, &[f]).unwrap())
+        .collect();
+    let tickets: Vec<String> = sends
+        .iter()
+        .map(|&op| {
+            loopback_only(
+                wait_seen(&a, op, "ticket", &mut sa)["ticket"]
+                    .as_str()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert_ne!(tickets[0], tickets[1]);
+    let recvs: Vec<u64> = tickets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| start_receive(&b, t, &tmp.path().join(format!("in{i}"))))
+        .collect();
+    for &r in &recvs {
+        wait_seen(&b, r, "offer", &mut sb);
+    }
+    let started = Instant::now();
+    for &r in &recvs {
+        assert_eq!(unsafe { dindu_respond(b.0, r, true) }, DINDU_OK);
+    }
+    // Both run at once: each has moved data before either finishes.
+    let mut both_moving = false;
+    while !both_moving && started.elapsed() < Duration::from_secs(20) {
+        let moving = recvs.iter().all(|&r| {
+            let mut p = DinduProgress::default();
+            let rc = unsafe { dindu_progress(b.0, r, &mut p) };
+            rc == DINDU_OK && p.bytes > 0 && p.bytes < p.total_bytes
+        });
+        both_moving = moving;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(both_moving, "receives did not run concurrently");
+    for &r in &recvs {
+        wait_seen(&b, r, "completed", &mut sb);
+    }
+    let secs = started.elapsed().as_secs_f64();
+    assert!(
+        secs >= 1.6,
+        "12 MiB at a shared 6 MiB/s took only {secs:.2}s"
+    );
+    for &op in &sends {
+        wait_seen(&a, op, "completed", &mut sa);
+    }
+    for i in 0..2 {
+        let got =
+            std::fs::read(tmp.path().join(format!("in{i}")).join(format!("f{i}.bin"))).unwrap();
+        assert_eq!(got, vec![i as u8 + 1; size]);
+    }
+    drain(&a, &mut sa);
+    drain(&b, &mut sb);
+    for &op in &sends {
+        assert_eq!(terminal_count(&sa, op), 1);
+    }
+    for &op in &recvs {
+        assert_eq!(terminal_count(&sb, op), 1);
+    }
+}
+
+#[test]
+fn active_operation_cap_returns_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("f.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let a = client(tmp.path(), "a");
+    let ops: Vec<u64> = (0..MAX_ACTIVE_OPS)
+        .map(|_| start_send(&a, &[&f]).unwrap())
+        .collect();
+    assert_eq!(start_send(&a, &[&f]), Err(DINDU_BUSY));
+    let mut seen = Vec::new();
+    assert_eq!(unsafe { dindu_cancel(a.0, ops[0]) }, DINDU_OK);
+    wait_for(&a, ops[0], "cancelled", &mut seen);
+    let again = start_send(&a, &[&f]).expect("a slot is free after one ends");
+    assert_eq!(unsafe { dindu_cancel(a.0, again) }, DINDU_OK);
+}
+
+fn relay_client(dir: &Path, name: &str) -> C {
+    let id = CString::new(dir.join(format!("{name}.key")).to_str().unwrap()).unwrap();
+    let mut c = ptr::null_mut();
+    assert_eq!(
+        unsafe { dindu_client_new(id.as_ptr(), 0, true, &mut c) },
+        DINDU_OK
+    );
+    C(c)
+}
+
+/// Through n0's public relay, as the app does by default: the ticket event names
+/// the relay; a relay-only ticket connects, and the path change to direct is
+/// reported. Needs internet: `cargo test -p dindu-ffi --test ffi -- --ignored`.
+#[test]
+#[ignore]
+fn relay_transfer_through_the_abi() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("f.bin");
+    std::fs::write(&f, vec![9u8; 2 * 1024 * 1024]).unwrap();
+    let (a, b) = (relay_client(tmp.path(), "a"), relay_client(tmp.path(), "b"));
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    let send = start_send(&a, &[&f]).unwrap();
+    let t = wait_for(&a, send, "ticket", &mut sa);
+    let relay = t["relay"]
+        .as_str()
+        .expect("ticket event names the relay")
+        .to_owned();
+    assert!(relay.starts_with("https://"), "{relay}");
+    // Keep only the relay: the receiver must find the sender through it.
+    let mut ticket = dindu_core::ticket::Ticket::decode(t["ticket"].as_str().unwrap()).unwrap();
+    let url = ticket.addr.relay_urls().next().unwrap().clone();
+    ticket.addr = dindu_core::EndpointAddr::new(ticket.addr.id).with_relay_url(url);
+    let r = start_receive(&b, &ticket.encode(), &tmp.path().join("in"));
+    let offer = wait_for(&b, r, "offer", &mut sb);
+    assert!(
+        offer["path"].as_str().unwrap().starts_with("relayed"),
+        "{offer}"
+    );
+    std::thread::sleep(Duration::from_secs(3)); // let hole punching upgrade the path
+    assert_eq!(unsafe { dindu_respond(b.0, r, true) }, DINDU_OK);
+    wait_for(&b, r, "completed", &mut sb);
+    wait_seen(&a, send, "completed", &mut sa);
+    let changes: Vec<_> = sb
+        .iter()
+        .filter(|e| e["op"] == r && e["kind"] == "path_changed")
+        .map(|e| e["path"].as_str().unwrap().to_owned())
+        .collect();
+    eprintln!("relay {relay}; receiver path changes: {changes:?}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("in").join("f.bin")).unwrap(),
+        vec![9u8; 2 * 1024 * 1024]
+    );
 }

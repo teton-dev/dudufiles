@@ -17,7 +17,7 @@ Unbuilt parts are marked **(planned)**.
 | Network attacker (on-path) | Read, modify, drop or inject packets | Read data, impersonate a peer, tamper |
 | Malicious peer | Any protocol message, any manifest | Write outside the download folder, overwrite files, exhaust resources, read unshared files |
 | Compromised signaling/rendezvous server **(planned)** | Sees and alters signaling messages | Impersonate a trusted peer, MITM pairing |
-| Compromised relay **(planned)** | Sees and alters relayed packets | Read data, tamper |
+| Compromised or malicious relay (n0's public relays when relays are on) | Sees and alters relayed packets, both peers' IP addresses and endpoint IDs, timing and volume | Read data, tamper, impersonate a peer: all prevented by end-to-end QUIC/TLS with the endpoint ID pinned in the ticket. Can deny service or log metadata. |
 | Ticket thief | Obtains an invitation ticket | Download the offered files |
 | Local unprivileged attacker | Can create files and junctions on the receiver | Redirect writes |
 
@@ -52,7 +52,9 @@ Unbuilt parts are marked **(planned)**.
 - Ticket = sender Endpoint ID + direct addresses + 128-bit random secret + expiry.
 - **Sender authenticity:** the receiver dials the Endpoint ID in the ticket, and TLS fails unless the peer holds that key. A MITM, or a compromised signaling or relay server, cannot impersonate the sender.
 - **Receiver authorization:** the receiver must present the secret over the encrypted channel. The comparison is constant-time.
-  - The sender aborts the invitation after 5 bad attempts.
+  - Several invitations can be open at once. One accept loop matches the secret in each `Hello` against all open invitations (constant-time each) and hands the connection to the match. A wrong secret cannot be attributed to one invitation, so **5 unknown-secret attempts revoke every open invitation that is still waiting for its receiver**; transfers already in progress are not interrupted. The count resets when no invitation is open. (With one invitation this is the previous per-invitation rule.) Guessing a 128-bit secret is infeasible anyway; this is defence in depth, and it lets anyone who can reach the port cancel waiting invitations (DoS, accepted).
+  - While a receiver is being served, a second connection with the same secret is refused (`Busy`). A failed or dropped connection releases the invitation for a reconnect.
+  - At most 32 connections may be in the handshake/`Hello` phase at once (15 s timeout each); more are refused. With no invitation open, every incoming connection is refused before the QUIC handshake completes.
   - The ticket expires (default 1 h).
   - It is **one-time**: the sender stops serving after one completed transfer unless the user asks otherwise.
 - **Ticket confidentiality:** anyone holding the ticket before it is used can claim the transfer. Share tickets over a channel you trust. The receiver still sees and approves the offer, and the sender sees the receiver's Endpoint ID.
@@ -68,7 +70,8 @@ Peers are remembered by Endpoint ID, so later connections are authenticated by T
 
 ## 6. Relay security (planned, M5)
 - iroh relays forward already-encrypted QUIC packets. The relay sees source and destination Endpoint IDs, IP addresses, timing and volume, but **never plaintext or keys**.
-- Relay use is opt-in and shown in the UI. File data over a relay is a separate opt-in. With it off, data waits for a direct path or fails.
+- Relays are **on by default** (the owner's choice, 2026-11-25) so transfers work across home routers. A "direct only" switch (app) / `--direct-only` (CLI) turns them off completely. The current path (relayed or direct) is shown for every transfer. There is not yet a mode that uses the relay only for setup and refuses relayed file data (planned).
+- No address-lookup or DNS publishing service is used. With relays on, the invitation contains the relay URL and the sender's public IP address.
 - The self-hosted relay supports access tokens, per-client rate limits and no persistent storage.
 
 ## 7. Metadata exposure
@@ -101,6 +104,7 @@ There is no telemetry, analytics or advertising. Logs never contain keys, secret
 | Malformed messages | postcard decoding into strict types. Unknown variants mean an error and the connection closes |
 | Executing received files | Never. Mark of the Web (`Zone.Identifier`, ZoneId=3) is applied before the file becomes visible |
 | Unsafe archive extraction | Not applicable. Dindufiles never extracts archives |
+| Slow-reading or stalled peer under a speed limit | Limiter waits are raced against the connection closing, so cancelling or a dropped peer ends a throttled transfer promptly and partial files are still cleaned up |
 
 ## 9. Known limitations
 - TOCTOU between the reparse-point check and file creation if a *local* attacker can modify the destination tree. A fix with handle-relative creation is planned (M6).

@@ -15,9 +15,10 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         TransferHub hub;
+        var settings = AppSettings.Load();
         try
         {
-            hub = TransferHub.Create(Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
+            hub = TransferHub.Create(Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread(), settings.UseRelays);
         }
         catch (Exception e)
         {
@@ -25,7 +26,7 @@ public partial class App : Application
             Exit();
             return;
         }
-        _window = new MainWindow(hub);
+        _window = new MainWindow(hub, settings);
         _window.Activate();
     }
 }

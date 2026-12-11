@@ -65,7 +65,6 @@ public sealed class InteropTransferTests : IDisposable
         var (ss, rs) = (new List<DinduEvent>(), new List<DinduEvent>());
 
         ulong send = sender.StartSend([src], 5);
-        Assert.Throws<DinduException>(() => sender.StartSend([src], 5)); // one invitation at a time
         var ticket = WaitFor(sender, send, "ticket", ss);
         Assert.StartsWith("dindu1", ticket.Ticket);
         Assert.Equal(2UL, ticket.Files);
@@ -84,6 +83,40 @@ public sealed class InteropTransferTests : IDisposable
         Assert.Equal("héllo", File.ReadAllText(Path.Combine(dest, "Fotos ünïcødé 📷", "notes.txt")));
         Assert.Equal(big, File.ReadAllBytes(Path.Combine(dest, "Fotos ünïcødé 📷", "sub", "data.bin")));
     }
+
+    /// <summary>Two invitations open at once from one client, both received, under a download limit.</summary>
+    [Fact]
+    public void ConcurrentSendsWithRateLimit()
+    {
+        var files = Enumerable.Range(0, 2).Select(i =>
+        {
+            string f = Path.Combine(_dir, $"f{i}.bin");
+            File.WriteAllBytes(f, Enumerable.Repeat((byte)(i + 1), 3 * 1024 * 1024).ToArray());
+            return f;
+        }).ToArray();
+        using var sender = NewClient("cs");
+        using var receiver = NewClient("cr");
+        receiver.SetRateLimits(0, 4 * 1024 * 1024); // 6 MiB total at 4 MiB/s: >= ~1.5 s
+        var (ss, rs) = (new List<DinduEvent>(), new List<DinduEvent>());
+
+        ulong[] sends = files.Select(f => sender.StartSend([f], 5)).ToArray();
+        var tickets = sends.Select(op => WaitSeen(sender, op, "ticket", ss)).ToArray();
+        Assert.NotEqual(tickets[0].Ticket, tickets[1].Ticket);
+        ulong[] recvs = tickets.Select((t, i) =>
+            receiver.StartReceive(t.Ticket!, Path.Combine(_dir, $"in{i}"), ConflictPolicy.Rename, Loopback(t))).ToArray();
+        foreach (var r in recvs) WaitSeen(receiver, r, "offer", rs);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var r in recvs) Assert.True(receiver.Respond(r, accept: true));
+        foreach (var r in recvs) WaitSeen(receiver, r, "completed", rs);
+        Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(1.2), $"limit not applied: {sw.Elapsed}");
+        foreach (var s in sends) WaitSeen(sender, s, "completed", ss);
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(File.ReadAllBytes(files[i]), File.ReadAllBytes(Path.Combine(_dir, $"in{i}", $"f{i}.bin")));
+    }
+
+    /// <summary>Events of concurrent operations arrive in any order.</summary>
+    private static DinduEvent WaitSeen(DinduClient c, ulong op, string kind, List<DinduEvent> seen) =>
+        seen.FirstOrDefault(e => e.Op == op && e.Kind == kind) ?? WaitFor(c, op, kind, seen);
 
     [Fact]
     public void InvalidTicketFailsOnce()

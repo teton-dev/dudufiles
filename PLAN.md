@@ -25,13 +25,16 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 
 ## 1. Current status (2026-11-25)
 
+Source is hosted in the **private** GitHub repository `teton-dev/dindufiles` (first push 2026-12-10).
+Making it public falls under the naming rule above.
+
 | Milestone | Status |
 |---|---|
 | M0: Research and architecture | **Done**. Decisions are in `ARCHITECTURE.md`. The raw-network baseline has not been run (no second host or iperf3, see §6.2). |
 | M1: Encrypted direct transport and CLI transfer | **Done**, verified by unit and in-process integration tests plus loopback benchmarks only. **No real two-machine transfer has been run yet.** |
-| M2: Internet connectivity (signaling, NAT traversal, pairing codes) | Not started |
+| M2: Internet connectivity (signaling, NAT traversal, pairing codes) | **Started** (§4.5): NAT traversal and relayed fallback through n0's public relays, on by default with a direct-only switch. Verified through the real relay on one machine only; **no cross-network test yet**. Not done: relay-for-setup-only mode, self-hosted relay (M5), pairing codes. |
 | M3: Production transfer engine (resume, persistence, reconnection) | Partially started. M1 already includes the pipelined multi-stream engine, directories, `.dindu-part` files and atomic finalize. Missing: resume, pause, reconnection, persistent state. |
-| M4: Windows desktop app | **In progress.** First slice built (see §4.1): WinUI 3 app with send, receive, offer review, live progress, cancel and connection type, over a new `dindu-ffi` C ABI. Not yet built: trusted devices, settings, tray, notifications, QR codes, installer. |
+| M4: Windows desktop app | **In progress.** WinUI 3 app (see §4.1) with send, receive, offer review, live progress, cancel and connection type over the `dindu-ffi` C ABI, **multiple simultaneous transfers** and **upload/download speed limits** (§4.4). Not yet built: trusted devices, other settings, tray, notifications, QR codes, installer. |
 | M5: Relay and self-hosting | Not started |
 | M6: Optimization and security hardening | Not started. Single-connection throughput ceiling identified (§6.1, R-07). |
 | M7: Distribution | **Started:** `scripts/package-release.ps1` builds a self-contained, unsigned `Dudufiles-<ver>-win-x64.zip` (see §4.2). Microsoft Store (MSIX) packaging is built and waiting on Partner Center identity values (§4.3). Not done: Store submission, auto-update, ARM64. Public name must be **Dudufiles** (see naming rule above). |
@@ -42,7 +45,7 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 3. **R-07 (perf):** profile the ~3 Gbit/s single-connection ceiling before tuning.
 4. **R-08 (perf):** batch small files per request, and measure fsync cost separately.
 5. **M3 resume:** a `.dindu-state` sidecar with a verified-chunk bitmap; keep part files once resume exists (R-05).
-6. **M2:** relay-assisted hole punching behind explicit settings, with the direct-data gate, then PAKE pairing codes.
+6. **M2:** a real cross-network test (two PCs on different home networks), then an optional "relay for setup only" mode (hold data until a direct path), then PAKE pairing codes.
 7. Fuzz targets (T-01) and `cargo audit` in CI.
 
 ---
@@ -112,6 +115,7 @@ Why the Store: Store-distributed MSIX packages are signed by Microsoft, which is
 - [ ] **Blocked on the owner:** Partner Center account, name reservation, identity values (Identity Name, Publisher, PublisherDisplayName), and a public URL for `PRIVACY.md`.
 - [ ] Not installed or run as a package (Developer Mode is off and the session is not elevated). The Windows App Certification Kit (WACK) has not been run. The packaged `%APPDATA%` redirection of `identity.key` is unverified.
 - [ ] Icons are placeholder artwork.
+- [ ] The Store screenshots predate the transfer list and speed-limit control (2026-11-25) and should be retaken before submission.
 
 ### 4.1 Desktop app (M4, first slice)
 Test levels: **F** = Rust tests through the C ABI, **C** = C# xunit through P/Invoke, **G** = GUI driven by UI Automation on this machine (not in the repo yet, T-09).
@@ -127,10 +131,32 @@ Test levels: **F** = Rust tests through the C ABI, **C** = C# xunit through P/In
 
 ---
 
+### 4.4 Simultaneous transfers and speed limits (M4, 2026-11-25)
+- [x] Core `send::Server`: one accept loop per endpoint routes connections to any number of open invitations by secret; per-invitation expiry, cancel and claim (`Busy` for a second receiver); concurrent handshakes capped at 32; refuses connections when nothing is offered. `serve_once` now runs on it (all earlier tests unchanged except the bad-attempt limit, now a server option). **U, I**
+- [x] Core `rate::RateLimiter` (token bucket with debt, 64 KiB slices, live rate changes, cancel-safe refunds) applied to sender writes and receiver reads; waits raced against connection close. **U, I**
+- [x] CLI: `send --limit` and `receive --limit` (e.g. `5M` = 5 MiB/s, minimum 16K). Parsing unit-tested; two-process runs of 32 MiB with `--limit 8M` took 4.0 s on either side, byte-identical.
+- [x] Review fixes before completion: reaching the bad-secret limit no longer revokes invitations that are serving a receiver (test `bad_secrets_do_not_interrupt_a_running_transfer`); the Reject is sent before invitations are ended; unlimited transfers use the original single write/read path; waiting streams re-check the rate every 250 ms (unit test); the app no longer overwrites a saved limit while loading (restart verified: both limits restored).
+- [x] FFI ABI 2: concurrent operations (cap 16, `DINDU_BUSY` beyond), client-wide `dindu_set_rate_limits`. **F, C**
+- [x] App: per-transfer cards in one list (offer review, invitation, progress, final state each per card), forms reset after starting; header speed-limit flyout (MB/s, saved to `settings.json`). Two simultaneous receives under a limit verified in the trimmed build. **G**
+- [ ] **Not verified in the GUI:** several simultaneous *sends* (needs the file/folder picker, which UI Automation cannot complete here; covered by core, FFI and C# tests), an upload limit in the app, changing a limit mid-transfer in the app (the core re-checks the rate every 250 ms, unit-tested), and closing the window with several transfers running.
+
+### 4.5 Internet connectivity: hole punching + relay fallback (M2, 2026-11-25)
+Reported problem: a receiver in another part of the country could not connect, and the invitation did not show the public IP. Cause: the endpoint was direct-only (no relay, so no public-address discovery, no hole punching).
+- [x] `NetConfig::use_relays` (`RelayMode::Default`, n0 public relays); no address lookup/publishing. `net::wait_online` waits ≤5 s for the home relay before an invitation is made, so the ticket carries the relay URL and the relay-reported public IP. Verified: CLI `send` now lists the public IP and the relay.
+- [x] Path changes reported (`SendEvent::PathChanged`, `ReceiveOptions::path_events`, FFI `path_changed` event; 1 s polling).
+- [x] CLI: relays on by default, `--direct-only` (global). App: relays on by default; "Connect across the internet" switch in the header flyout (saved; applies after restart). Invitation card says which relay is used.
+- [x] FFI ABI 3: `dindu_client_new(..., use_relays, ...)`, `relay` field in `ticket` events.
+- [x] Real-relay tests (ignored by default, need internet): core `transfer_via_public_relay` and FFI `relay_transfer_through_the_abi`. A ticket with **only** the relay URL connects through `usw1-1.relay.n0.iroh.link`, starts relayed, and switches to `direct (local network)` after hole punching (both ends on this machine). **R**
+- [ ] **Not verified:** two different networks / real NATs (needs a second site), symmetric NAT (relay-only throughput), the app GUI with relays (covered through FFI and C# builds only), and the Store build with relays.
+- [ ] Follow-ups: "relay for setup only" mode; optional self-hosted relay (M5); consider showing the relay region.
+
 ## 5. Known bugs and limitations
-- No NAT traversal or relay yet. Peers must be directly reachable (same LAN or a public address). The Windows Firewall prompts on first `send`.
+- With relays on, connections across home routers rely on n0's public relays (third-party infrastructure, no SLA; they see IPs, endpoint IDs and traffic volume). Hole punching fails on some networks (e.g. symmetric NAT on both ends); the transfer then runs over the relay, which can be much slower. With "direct only", peers must be directly reachable. The Windows Firewall prompts on first `send`.
+- The relay connection is made at the first transfer and kept until the app closes.
 - No persistent resume. On an in-process failure or a cancel (CLI Ctrl-C, app Cancel or close), unfinished `.dindu-part` files are deleted and finalized files are kept. Only a **hard kill or crash** of the receiver leaves `.dindu-part` files, and a rerun then names its output `name (1)` (R-15, superseded by resume).
-- The sender handles one connection at a time, and an unauthenticated peer can hold the slot for up to the 15 s hello timeout (R-03).
+- Unauthenticated peers can each hold one of 32 handshake slots for up to the 15 s hello timeout; beyond that, new connections are refused until slots free up (R-03, mitigated).
+- Five unknown-secret attempts revoke **all** invitations still waiting for a receiver (they cannot be attributed to one; running transfers continue); anyone who can reach the port can therefore cancel waiting invitations (DoS).
+- A receiver-side speed limit can be exceeded briefly at the start (up to one 32 MiB QUIC receive window is buffered before reads are paced).
 - Directory symlinks and junctions on the **sender** side are skipped, not followed (by design).
 - TOCTOU: a local attacker on the receiving machine who can swap a directory for a junction between the check and the create could redirect writes (R-04).
 - Ticket expiry uses the sender's clock.
@@ -151,6 +177,7 @@ Environment: one machine (7800X3D, 32 GB, Windows 11 LTSC 24H2), sender and rece
 | 2026-11-25 | 2 GiB single file, after fsync + stream cap | streams 4, chunk 1 MiB | 357, 355, 362 MiB/s (no regression) |
 | 2026-11-25 | 5,000 × 16 KiB files (78 MiB) | streams 4 | 11 MiB/s (first run), 24 MiB/s (second run), about 0.7–1.4 ms per file |
 | 2026-11-25 | Reference: `Copy-Item` of the 2 GiB file, same disk | n/a | about 4,150 MiB/s |
+| 2026-11-25 | 2 GiB, after `send::Server` + limiter (unlimited), interleaved with the previous commit's build | streams 4, chunk 1 MiB | new 336 / 196 / 278 MiB/s vs old 330 / 277 / 284 MiB/s. The machine was in interactive use, so runs are noisy (lower than the 355–362 above for both builds); no regression distinguishable from noise. |
 
 **Interpretation:**
 - Stream count barely matters, and the disk is more than 10× faster than the transfer. So the ceiling is per-connection processing (the noq/QUIC datapath on one core, TLS crypto, UDP syscalls, and both endpoints sharing one process), not disk or stream concurrency. This is a hypothesis to profile (R-07), not a conclusion.
@@ -172,7 +199,7 @@ See `SECURITY.md`. Open items:
 - Handle-relative file creation (R-04)
 - PAKE crate selection and audit status (M2)
 - Rendezvous rate limiting (M2)
-- Unauthenticated-peer slot holding (R-03)
+- Unauthenticated-peer slot holding (R-03, mitigated by the 32-slot cap)
 
 ---
 
@@ -194,6 +221,16 @@ See `SECURITY.md`. Open items:
 | 2026-11-25 | `dotnet list package --vulnerable --include-transitive` (App, Interop.Tests) | no vulnerable packages |
 | 2026-11-25 | `cargo audit` (after adding tokio-util/serde_json, 390 crates) | 0 vulnerabilities, same 11 warnings (R-14) |
 | 2026-11-25 | `scripts/package-release.ps1` + fresh extraction launch + CLI→packaged app transfer | passed (after the EnableMsixTooling fix; the first package crashed on start) |
+| 2026-11-25 | `cargo test --workspace` (after concurrent sends + speed limits) | 32 unit + 16 core integration + 7 FFI + 1 CLI passed, 1 ignored. New: limiter unit tests (paused time), `concurrent_invitations_on_one_endpoint`, `second_receiver_with_same_invitation_is_busy`, `no_open_invitation_refuses_connections`, `sender_side_limit_is_enforced`, `receiver_side_limit_is_enforced`, `cancel_during_throttled_receive_is_prompt`; FFI `concurrent_sends_and_receives_with_rate_limit`, `active_operation_cap_returns_busy` |
+| 2026-11-25 | `cargo clippy --workspace --all-targets`, `cargo fmt --all` | clean |
+| 2026-11-25 | `dotnet test Dindufiles.Interop.Tests` | 5 passed (new: `ConcurrentSendsWithRateLimit`). That test first failed 3 of 12 runs: its helper discarded the second invitation's ticket when it arrived first (test bug); fixed with an order-independent wait, then 15/15 passed |
+| 2026-11-25 | After review fixes: `cargo test --workspace` ×3 (core), FFI ×5 | 33 unit + 17 core integration (new `bad_secrets_do_not_interrupt_a_running_transfer`, `raising_the_limit_speeds_up_a_waiting_caller`) + 7 FFI + 1 CLI, all passing every run; clippy and fmt clean |
+| 2026-11-25 | Trimmed release build: limits persist across restart | passed: upload 2 MB/s and download 3.5 MB/s restored in the label and settings.json after restart. GUI automation then stopped, because the flyout takes keyboard focus when the window is brought forward and caught keystrokes typed in other apps |
+| 2026-11-25 | `scripts/package-store.ps1 -Placeholder -Version 1.0.0` (new controls) | builds, 14.3 MB |
+| 2026-11-25 | Relays: `cargo test --workspace` + clippy + fmt | 33 unit + 17 core integration + 7 FFI + 1 CLI passed; 3 ignored (4 GiB file, two real-relay tests) |
+| 2026-11-25 | `cargo test -p dindu-core --test transfer transfer_via_public_relay -- --ignored`; `cargo test -p dindu-ffi --test ffi relay_transfer -- --ignored` | passed: relay-only ticket, first path relayed, then direct (local network); byte-identical |
+| 2026-11-25 | CLI `send` with relays | invitation lists the public IPv4, the relay (usw1-1) and LAN addresses |
+| 2026-11-25 | Trimmed release build, UI Automation: set a 4 MB/s download limit in the header flyout, then two simultaneous receives from two CLI senders | passed: limit label and settings.json updated; two offer cards; both transfers running at once; both completed in 6.0 s (24 MiB at 4 MiB/s), byte-identical; test folders in Downloads removed |
 | 2026-11-25 | `cargo audit` | 0 vulnerabilities; 11 warnings: `heapless 0.7.17` unsound ×9 and `atomic-polyfill` unmaintained, both via `postcard` (also used by iroh-relay); `chrono` unmaintained (transitive). See R-14. |
 
 ---
@@ -246,7 +283,7 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | R-17 | Low (mostly fixed, F-12; remaining: per-file `finalize` is already on writer threads) | M3 | Performance/AGENTS §6 | Blocking filesystem work runs on async executor threads: `Plan::build` (directory creation and existence checks), zero-length `finalize` (now with fsync), and `cleanup`. | Stalls the runtime on directories with 100k entries or slow disks. | Move these into `spawn_blocking`. |
 | R-18 | Low | M3 | Correctness | The sender never applies its own manifest limits (entry count, encoded size ≤64 MiB) in `manifest::build`, so an oversized share fails only at the receiver. | Confusing failure after the invitation is shared. | Validate in `build` (reuse `Manifest::validate`) and report it to the user. |
 | R-19 | Low | M3 | Correctness | `fold_key` uses Unicode `to_uppercase`, which folds more than NTFS does (`ß`→`SS`). The sender may skip, or the receiver reject, two legitimately distinct names. | Rare false "duplicate" errors. | Use simple per-character uppercasing that matches the NTFS upcase table more closely, and document the residual mismatch. |
-| R-20 | Medium | M4 | Architecture | One active invitation per client/endpoint (FFI returns BUSY), because `serve_once` owns `endpoint.accept()`. | The user can't offer two different shares at once. | An accept dispatcher on the shared endpoint that routes connections to invitations by secret after Hello. |
+| R-20 | **Resolved** (2026-11-25) | M4 | Architecture | One active invitation per client/endpoint (FFI returned BUSY), because `serve_once` owned `endpoint.accept()`. | The user couldn't offer two different shares at once. | Done: `send::Server` dispatches connections to invitations by secret after Hello; `serve_once` is built on it. |
 | R-21 | Resolved for the zip (self-contained publish, §4.2) | M7 | Distribution | The app needs the Windows App Runtime 1.8 (unpackaged). It's installed here, but not on a clean PC. | The app won't start on a machine without the runtime. | The installer bootstraps the runtime, or use a self-contained Windows App SDK deployment. Decide in M7. |
 | R-22 | Low | M4 | UX/correctness | The sender's "completed" event `elapsed_ms` includes time spent waiting for the recipient. The app ignores it and measures from the first byte, but the field is misleading. | Wrong numbers for future consumers. | Measure from Accept in `run_send`. |
 | R-23 | Resolved | M7 | Naming | Internal name is baked into protocol and on-disk identifiers. | n/a | **Decided 2026-11-25 by the owner: keep them as hidden internal identifiers** (see the naming rule at the top). Public builds change only user-visible branding. |

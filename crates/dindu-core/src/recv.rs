@@ -18,18 +18,19 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{sync::mpsc, task::JoinSet};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, warn};
 
 use crate::{
     Cancelled, PIPELINE_DEPTH, Progress,
     fsutil::{self, ConflictPolicy, SafeDirs, write_all_at},
     manifest::{EntryKind, Manifest, system_time},
-    net::{PathKind, path_kind},
+    net::{PathKind, path_kind, watch_path},
     proto::{
         self, CHUNK_HEADER_LEN, ChunkHeader, ChunkRequest, ChunkStatus, ClientMsg,
         MAX_MANIFEST_MSG, ServerMsg, codes,
     },
+    rate::{RateLimiter, SLICE_BYTES},
     ticket::Ticket,
 };
 
@@ -45,6 +46,13 @@ pub struct ReceiveOptions {
     pub outstanding: usize,
     /// Apply the sender's modification times.
     pub keep_mtime: bool,
+    /// Caps the download rate. Share one limiter between transfers to cap their
+    /// combined rate. Enforced by reading slower, which QUIC flow control turns
+    /// into a slower sender; up to one receive window may arrive faster at first.
+    pub limiter: Option<Arc<RateLimiter>>,
+    /// Receives the new path kind whenever the connection's path changes
+    /// (e.g. relayed → direct after hole punching).
+    pub path_events: Option<mpsc::UnboundedSender<PathKind>>,
 }
 
 impl ReceiveOptions {
@@ -56,6 +64,8 @@ impl ReceiveOptions {
             batch_chunks: 8,
             outstanding: 2,
             keep_mtime: true,
+            limiter: None,
+            path_events: None,
         }
     }
 }
@@ -296,6 +306,11 @@ where
     .await?;
     let sender = conn.remote_id();
     let (path, _) = path_kind(&conn);
+    let _path_watch = opts.path_events.clone().map(|tx| {
+        AbortOnDropHandle::new(tokio::spawn(watch_path(conn.clone(), path, move |p| {
+            let _ = tx.send(p);
+        })))
+    });
     let (mut cs, mut cr) = conn.open_bi().await?;
     proto::write_msg(
         &mut cs,
@@ -423,6 +438,7 @@ async fn run_transfer(
             plan.clone(),
             opts.outstanding.clamp(1, 16),
             progress.clone(),
+            opts.limiter.clone(),
         ));
     }
     // On the first failure or a cancellation: stop writers, then close the
@@ -467,6 +483,7 @@ async fn worker(
     plan: Arc<Plan>,
     max_outstanding: usize,
     progress: Arc<Progress>,
+    limiter: Option<Arc<RateLimiter>>,
 ) -> Result<()> {
     if queue.lock().unwrap().is_empty() {
         return Ok(());
@@ -526,7 +543,21 @@ async fn worker(
                     .recv()
                     .await
                     .ok_or_else(|| anyhow!("writer stopped"))?;
-                recv.read_exact(&mut buf[..expected as usize]).await?;
+                // Unlimited (the app's default): one read, as without a limiter.
+                match limiter.as_ref().filter(|l| l.rate_bps() > 0) {
+                    None => recv.read_exact(&mut buf[..expected as usize]).await?,
+                    Some(l) => {
+                        for piece in buf[..expected as usize].chunks_mut(SLICE_BYTES) {
+                            // A throttled wait must end when the transfer is stopped
+                            // (cancel or failure closes the connection).
+                            tokio::select! {
+                                _ = l.acquire(piece.len()) => {}
+                                e = conn.closed() => bail!("connection closed: {e}"),
+                            }
+                            recv.read_exact(piece).await?;
+                        }
+                    }
+                }
                 if wtx.send((hdr, buf)).await.is_err() {
                     break;
                 }
