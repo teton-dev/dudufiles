@@ -194,22 +194,31 @@ struct Slot {
     part: PathBuf,
     done: AtomicU64,
     finalized: AtomicBool,
+    /// Set once this transfer itself created the part file. `cleanup` removes
+    /// only such files: a part file this transfer never created belongs to
+    /// someone else (another receive into the same folder, or the user).
+    created: AtomicBool,
     handle: Mutex<Option<Arc<std::fs::File>>>,
 }
 
 impl Slot {
+    /// Creates the part file. `create_new` never opens (or truncates) anything
+    /// that already exists, so success proves the file is ours.
+    fn create_part(&self) -> std::io::Result<std::fs::File> {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.part)?;
+        self.created.store(true, Ordering::Release);
+        Ok(f)
+    }
+
     fn file(&self) -> std::io::Result<Arc<std::fs::File>> {
         let mut h = self.handle.lock().unwrap();
         if let Some(f) = h.as_ref() {
             return Ok(f.clone());
         }
-        // create_new: never open (or truncate) anything that already exists.
-        let f = Arc::new(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.part)?,
-        );
+        let f = Arc::new(self.create_part()?);
         *h = Some(f.clone());
         Ok(f)
     }
@@ -247,6 +256,10 @@ impl Plan {
                             slots.push(None);
                         }
                         Some(target) => {
+                            // Reserve the part name too: a later entry (or an
+                            // entry named like another's part file) must not
+                            // pick it as a final name.
+                            taken.insert(fsutil::part_path(&target));
                             taken.insert(target.clone());
                             slots.push(Some(Arc::new(Slot {
                                 index: i as u32,
@@ -257,6 +270,7 @@ impl Plan {
                                 target: Mutex::new(target),
                                 done: AtomicU64::new(0),
                                 finalized: AtomicBool::new(false),
+                                created: AtomicBool::new(false),
                                 handle: Mutex::new(None),
                             })));
                         }
@@ -301,12 +315,7 @@ impl Plan {
         let f = match slot.handle.lock().unwrap().take() {
             Some(f) => f,
             // Zero-length file: no chunk ever created it.
-            None => Arc::new(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&slot.part)?,
-            ),
+            None => Arc::new(slot.create_part()?),
         };
         // MOTW first: writing the alternate stream updates the file's mtime.
         if let Err(e) = fsutil::mark_of_the_web(&slot.part) {
@@ -350,10 +359,11 @@ impl Plan {
         Ok(())
     }
 
-    /// Removes leftover part files after a failed or cancelled transfer.
+    /// Removes the part files this transfer created and did not finalize, after a
+    /// failed or cancelled transfer.
     fn cleanup(&self) {
         for s in self.slots.iter().flatten() {
-            if !s.finalized.load(Ordering::Acquire) {
+            if s.created.load(Ordering::Acquire) && !s.finalized.load(Ordering::Acquire) {
                 s.handle.lock().unwrap().take();
                 let _ = std::fs::remove_file(&s.part);
             }
@@ -774,6 +784,43 @@ mod tests {
         let need = |c| required_bytes(&m, tmp.path(), c).unwrap();
         assert_eq!(need(ConflictPolicy::Skip), 4096);
         assert_eq!(need(ConflictPolicy::Rename), 3 * 4096 + 4096);
+    }
+
+    fn plan_for(entries: Vec<Entry>, dest: &Path) -> Plan {
+        let m = Arc::new(Manifest {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            entries,
+        });
+        Plan::build(m, &ReceiveOptions::new(dest)).unwrap()
+    }
+
+    #[test]
+    fn an_offered_name_cannot_collide_with_another_entrys_part_file() {
+        for names in [["a", "a.dindu-part"], ["a.dindu-part", "a"]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = plan_for(names.iter().map(|n| file(n, 1)).collect(), tmp.path());
+            let slots: Vec<_> = plan.slots.iter().flatten().collect();
+            let mut used = HashSet::new();
+            for s in &slots {
+                assert!(used.insert(s.target.lock().unwrap().clone()), "{names:?}");
+                assert!(used.insert(s.part.clone()), "{names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_a_part_file_this_transfer_did_not_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = plan_for(vec![file("a.bin", 1), file("b.bin", 1)], tmp.path());
+        let (a, b) = (plan.slot(0).unwrap(), plan.slot(1).unwrap());
+        // Another receive into the same folder planned the same name and won
+        // the race to create the part file.
+        std::fs::write(&a.part, b"theirs").unwrap();
+        assert!(a.file().is_err());
+        b.file().unwrap();
+        plan.cleanup();
+        assert_eq!(std::fs::read(&a.part).unwrap(), b"theirs");
+        assert!(!b.part.exists(), "our own part file is removed");
     }
 
     #[cfg(windows)]

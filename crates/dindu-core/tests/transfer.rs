@@ -1185,6 +1185,88 @@ async fn bad_secrets_do_not_interrupt_a_running_transfer() {
     );
 }
 
+/// The fifth bad secret revokes the invitations that are waiting. They are
+/// ended only once the Reject has been delivered, so a receiver arriving in
+/// between must be refused at once, not served and then cut off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receiver_arriving_during_a_revocation_is_refused_not_cut_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.bin");
+    write_pattern(&src, 1000, 71);
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(&[src], manifest::DEFAULT_CHUNK_SIZE).unwrap());
+    let st = {
+        let (ep, t) = (p.sender.clone(), p.ticket.clone());
+        tokio::spawn(async move {
+            let server = send::Server::new(
+                ep,
+                send::ServerOptions {
+                    max_bad_attempts: 1,
+                    ..Default::default()
+                },
+            );
+            server
+                .serve(
+                    lm,
+                    &t,
+                    SendOptions::default(),
+                    Arc::new(Progress::default()),
+                    None,
+                )
+                .await
+        })
+    };
+    // A guesser that reads the Reject but keeps the connection open, which
+    // holds the sender in its linger while the invitation is being revoked.
+    let guesser = endpoint().await;
+    let conn = guesser
+        .connect(p.ticket.addr.clone(), proto::ALPN)
+        .await
+        .unwrap();
+    let (mut s, mut r) = conn.open_bi().await.unwrap();
+    let mut forged = p.ticket.secret;
+    forged[0] ^= 0xff;
+    proto::write_msg(
+        &mut s,
+        &ClientMsg::Hello {
+            version: proto::PROTOCOL_VERSION,
+            secret: forged,
+        },
+    )
+    .await
+    .unwrap();
+    let reply: ServerMsg = proto::expect_msg(&mut r, proto::MAX_CONTROL_MSG)
+        .await
+        .unwrap();
+    assert!(matches!(reply, ServerMsg::Reject(_)));
+
+    let dest = tmp.path().join("dest");
+    let late = tokio::time::timeout(
+        Duration::from_secs(3),
+        receive_owned(
+            p.receiver.clone(),
+            p.ticket.clone(),
+            ReceiveOptions::new(&dest),
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the late receiver must be refused promptly, not left waiting");
+    assert!(
+        format!("{:#}", late.unwrap_err()).contains("rejected"),
+        "late receiver was not rejected"
+    );
+    assert!(!dest.exists());
+
+    drop(conn);
+    let res = tokio::time::timeout(Duration::from_secs(10), st)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(format!("{:#}", res.unwrap_err()).contains("revoked"));
+}
+
 /// Through n0's public relay: the ticket carries only the relay URL (no IP
 /// addresses), so the connection must start relayed. Needs internet access:
 /// `cargo test -p dindu-core --test transfer via_public_relay -- --ignored`.

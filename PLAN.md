@@ -255,6 +255,7 @@ See `SECURITY.md`. Open items:
 | 2026-12-10 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` | clean; 66 passed (1 + 40 + 18 + 7), 3 ignored |
 | 2026-12-10 | Both real-relay tests (`--ignored`), `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | relay tests passed; build 0 warnings; 5 passed |
 | 2026-12-11 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` (LAN discovery, after review fixes) | clean; 77 passed (1 + 44 + 25 + 7), 3 ignored. `two_instances_discover_each_other` needs an active IPv4 adapter |
+| 2026-12-11 | `cargo clippy --workspace --all-targets`, `cargo test --workspace` (CX-01 and CX-02 fixes, version 0.1.3) | clean; 80 passed (1 + 46 + 26 + 7), 3 ignored. New: `receiver_arriving_during_a_revocation_is_refused_not_cut_off` (fails without the fix), and two `recv` unit tests for part-file reservation and cleanup |
 | 2026-12-11 | Both real-relay tests (`--ignored relay`) | passed |
 | 2026-12-11 | `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | build 0 warnings; 6 passed (new: `SendToANearbyPc`) |
 
@@ -334,15 +335,15 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | T-10 | Low | C# test for `Cancel` mid-transfer and for `Respond(false)` through P/Invoke (covered in Rust only). |
 | T-07 | Low | `Reject(Expired)` path when expiry happens between accept and Hello (needs an injectable clock). |
 
-### 9.4 Codex review (2026-12-10, open)
+### 9.4 Codex review (2026-12-10; CX-01 and CX-02 fixed in 0.1.3, the rest open)
 Codex CLI 0.169.0, read-only, on a snapshot of `7fa3637`. Each item below was checked
 against the code by reading it; none was reproduced at run time. Severity is as recorded
 here; Codex rated CX-03 and CX-17 High and CX-13 Medium.
 
 | ID | Severity | Issue | Smallest fix |
 |---|---|---|---|
-| CX-01 | High | `Plan` reserves final names but not part names, and `cleanup` deletes any unfinished slot's part path. Two receives of the same name into one folder (or an offer holding `a` and `a.dindu-part`) can delete the other's file. | Delete only part files this transfer created; reserve part names or make them unique. |
-| CX-02 | Medium | The fifth bad secret revokes a snapshot of waiting invitations up to 5 s later, so one claimed meanwhile is cut off mid-transfer. | Mark revoked under the registry lock. |
+| CX-01 | High (**fixed 0.1.3**) | `Plan` reserves final names but not part names, and `cleanup` deletes any unfinished slot's part path. Two receives of the same name into one folder (or an offer holding `a` and `a.dindu-part`) can delete the other's file. | Delete only part files this transfer created; reserve part names or make them unique. Done: part names are reserved in the plan and `cleanup` removes only part files this transfer created (`Slot::created`). |
+| CX-02 | Medium (**fixed 0.1.3**) | The fifth bad secret revokes a snapshot of waiting invitations up to 5 s later, so one claimed meanwhile is cut off mid-transfer. | Mark revoked under the registry lock. Done: the invitations being revoked are claimed under the lock, so a receiver arriving before the Reject is delivered is refused, not cut off. |
 | CX-03 | Medium | CLI `bench` removes an existing `<dir>/received` folder. | Use a fresh directory of its own. |
 | CX-04 | Medium | Cancel is not checked while zero-length files are finalized. | Check the cancel flag per file. |
 | CX-05 | Medium | The sender reports every offered file as sent even when the receiver skipped them. | Send counts with `Done`, or drop the claim. |

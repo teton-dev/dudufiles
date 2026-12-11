@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "dindu"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "dindu-core"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "dindu-ffi"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "dindu-core",

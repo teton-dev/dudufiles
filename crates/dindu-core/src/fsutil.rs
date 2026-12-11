@@ -212,7 +212,10 @@ pub fn resolve_target(
     taken: &HashSet<PathBuf>,
 ) -> io::Result<Option<PathBuf>> {
     let base = dir.join(name);
-    let free = |p: &Path| !exists_any(p) && !taken.contains(p) && !exists_any(&part_path(p));
+    let free = |p: &Path| {
+        let part = part_path(p);
+        !exists_any(p) && !taken.contains(p) && !exists_any(&part) && !taken.contains(&part)
+    };
     if free(&base) {
         return Ok(Some(base));
     }

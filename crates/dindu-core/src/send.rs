@@ -507,6 +507,13 @@ async fn authenticate(
                     .collect();
                 let revoked = if reg.bad_attempts >= inner.opts.max_bad_attempts {
                     reg.bad_attempts = 0;
+                    // Claim them now, under the lock: they are only ended after
+                    // the Reject below is delivered (up to REJECT_LINGER), and a
+                    // receiver connecting meanwhile must be refused instead of
+                    // starting a transfer that the revocation would then cut off.
+                    for inv in &waiting {
+                        inv.claimed.store(true, Ordering::Release);
+                    }
                     waiting.clone()
                 } else {
                     vec![]
