@@ -25,8 +25,9 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 
 ## 1. Current status (2026-11-25)
 
-Source is hosted in the **private** GitHub repository `teton-dev/dindufiles` (first push 2026-12-10).
-Making it public falls under the naming rule above.
+Source is hosted in the GitHub repository `teton-dev/dudufiles` (renamed from `dindufiles` by the owner
+on 2026-12-11; first push 2026-12-10). It was private when this was written; the owner has said
+they will make it public, which the in-app update notice (§4.8) needs.
 
 2026-12-10: shorter invitation codes and a free-space check for downloads (§4.6), and a Codex
 review whose findings are open (§9.4).
@@ -160,6 +161,14 @@ Reported problem: a receiver in another part of the country could not connect, a
 - [x] A drive that fills up while receiving adds advice to the error. **U** (synthetic `ERROR_DISK_FULL`).
 - Not covered: other running transfers competing for the same space, and FAT32's 4 GiB per-file limit.
 
+### 4.8 Update notices (0.1.4, 2026-12-11)
+Owner's choices: on by default with a toggle; the repo will be public; a `whatsnew.txt` carries the notes and the app shows a truncated version. Privacy text in `PRIVACY.md`, risks in `SECURITY.md`.
+- [x] `whatsnew.txt` at the repo root: first line `version: X.Y.Z`, then the notes (Markdown headings allowed). It is attached to each GitHub release as an asset; the app reads `https://github.com/teton-dev/dudufiles/releases/latest/download/whatsnew.txt`. `scripts/package-release.ps1` refuses to package when its version differs from `Cargo.toml`.
+- [x] `Services/UpdateChecker.cs` + `Services/WhatsNew.cs` (UI-free, also compiled into the interop tests): one HTTPS GET, 10 s timeout, 16 KiB cap, three-part numeric versions compared as numbers, notes shown as plain text cut to 280 characters, link fixed in code. Nothing is downloaded or run. **U** (14 xunit cases incl. a local HTTP server).
+- [x] App: `AppSettings.UpdateChecks` (default on), `LastUpdateCheck` (one check per day), `DismissedUpdate`; an `InfoBar` under the header; toggle in the Connections flyout; skipped in the Store (MSIX) build via `GetCurrentPackageFullName`.
+- Release steps: bump `Cargo.toml` and the csproj fallback version; edit `whatsnew.txt`; `pwsh scripts/package-release.ps1`; push; `gh release create vX.Y.Z <zip> <zip>.sha256 whatsnew.txt --notes-file <whatsnew.txt without its first line>`.
+- **Not verified:** the live URL (the repo was private when built, so the real request returns 404 until it is public and a release carries `whatsnew.txt`).
+
 ### 4.7 Nearby PCs: LAN discovery and click to send (2026-12-11)
 Owner's choices: off by default; click a listed PC to send, which gets an accept/decline pop-up; PCs are shown by Windows name. Design in `ARCHITECTURE.md` §5b, risks in `SECURITY.md` §5.
 - [x] Signed multicast beacon, bounded peer list, push protocol, C ABI 4, C# interop, app toggle, list and pop-up. **U, I**, interop test, and **G** with two copies of the app on one PC (separate `APPDATA`): discover each other, decline, accept (file byte-identical), "Not now" then answer on the card, second request while one waits is refused with a reason, closing with an offer waiting asks first, turning it off removes the PC from the other list, a sender cancelling closes the pop-up, and the close confirmation is not held up by queued offers.
@@ -256,6 +265,8 @@ See `SECURITY.md`. Open items:
 | 2026-12-10 | Both real-relay tests (`--ignored`), `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | relay tests passed; build 0 warnings; 5 passed |
 | 2026-12-11 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` (LAN discovery, after review fixes) | clean; 77 passed (1 + 44 + 25 + 7), 3 ignored. `two_instances_discover_each_other` needs an active IPv4 adapter |
 | 2026-12-11 | `cargo clippy --workspace --all-targets`, `cargo test --workspace` (CX-01 and CX-02 fixes, version 0.1.3) | clean; 80 passed (1 + 46 + 26 + 7), 3 ignored. New: `receiver_arriving_during_a_revocation_is_refused_not_cut_off` (fails without the fix), and two `recv` unit tests for part-file reservation and cleanup |
+| 2026-12-11 | Save-folder failures (reported by a user as a bare "Access is denied (os error 5)"): error now names the folder with advice, and the invitation is no longer ended by a `Decline`; `dindu-core` tests 46 + 27 passed, clippy clean, CLI repro into `C:\Windows\System32` then a retry on the same invitation | passed; the real cause on the user's PC is not confirmed |
+| 2026-12-11 | Update notices: `dotnet test Dindufiles.Interop.Tests` (version parsing, summary, size cap, local HTTP server), `dotnet build Dindufiles.App`, `cargo clippy` / `cargo test --workspace`; a throwaway app copy pointed at a local server showed the notice with the truncated notes, Close remembered the version (`DismissedUpdate`) | 20 C# tests passed (14 new), 81 Rust tests passed, 0 warnings; the live GitHub URL is **not** verified (repo private) |
 | 2026-12-11 | Both real-relay tests (`--ignored relay`) | passed |
 | 2026-12-11 | `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | build 0 warnings; 6 passed (new: `SendToANearbyPc`) |
 

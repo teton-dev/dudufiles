@@ -11,6 +11,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -54,6 +55,12 @@
                                        Text="Send to PCs on your network without an invitation code. While on, anyone on the network can see this PC's name and ID and ask to send you files; nothing is saved unless you accept. Leave it off on public Wi-Fi." />
                             <TextBlock x:Name="NearbyNote" TextWrapping="Wrap" Visibility="Collapsed"
                                        Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                            <ToggleSwitch x:Name="UpdatesSwitch" Header="Update notices" Margin="0,8,0,0"
+                                          OnContent="Check for new versions" OffContent="Off"
+                                          Toggled="OnUpdatesToggled" />
+                            <TextBlock Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       Text="Once a day, asks github.com whether a newer version exists and shows what changed. GitHub sees this PC's IP address and the app version. Nothing is downloaded or installed. Not used in the Microsoft Store version." />
                             <TextBlock Text="Speed limits" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0" />
                             <NumberBox x:Name="UploadLimitBox" Header="Upload (MB/s, all sends together)"
                                        PlaceholderText="Unlimited" Minimum="0" SmallChange="1" LargeChange="10"
@@ -81,7 +88,15 @@
             </Button>
         </Grid>
 
-        <SelectorBar x:Name="Tabs" Grid.Row="1" Margin="16,0" SelectionChanged="OnTabChanged">
+        <!-- Shown once when a newer release exists (see CheckForUpdateAsync). -->
+        <InfoBar x:Name="UpdateBar" Grid.Row="1" Margin="16,0,16,8" IsOpen="False" IsClosable="True"
+                 Severity="Informational" Closed="OnUpdateBarClosed">
+            <InfoBar.ActionButton>
+                <HyperlinkButton x:Name="UpdateLink" Content="See all changes" />
+            </InfoBar.ActionButton>
+        </InfoBar>
+
+        <SelectorBar x:Name="Tabs" Grid.Row="2" Margin="16,0" SelectionChanged="OnTabChanged">
             <SelectorBarItem x:Name="SendTab" Text="Send" IsSelected="True">
                 <SelectorBarItem.Icon><FontIcon Glyph="&#xE724;" /></SelectorBarItem.Icon>
             </SelectorBarItem>
@@ -92,7 +107,7 @@
 
         <!-- The forms start transfers; every transfer (sends and receives, any
              number at once) lives in the list below, whichever tab is shown. -->
-        <ScrollViewer Grid.Row="2" Padding="24,12,24,24"
+        <ScrollViewer Grid.Row="3" Padding="24,12,24,24"
                       HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Spacing="16">
                 <Grid>

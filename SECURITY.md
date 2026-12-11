@@ -68,6 +68,12 @@ Unbuilt parts are marked **(planned)**.
 - **Exposure while on:** the push protocol is offered only to loopback, private, link-local, unique-local and 100.64.0.0/10 (carrier-grade NAT, also used by VPNs such as Tailscale) source addresses; names are limited to 63 bytes without control or bidirectional characters; requests are capped at 4 open at once, one per device ID. A device can create new IDs, so it can still occupy those 4 places or raise repeated pop-ups. A request that produces no offer within 30 s is dropped without showing anything, an unanswered offer is dropped after 15 min, and message buffers grow only as data arrives. A device that keeps presenting an offer and withdrawing it still leaves a failed entry and raises the window each time. Turning Nearby PCs off ends new requests.
 - **Denial of service that remains:** a hostile device can crowd real PCs out of the list (64 entries, 200 beacons/s), pin an entry to dead addresses or an old name by replaying beacons, or hold the 32 handshake slots, which also delays receivers of open invitations.
 
+### Update notices (implemented, on by default, not in the Store build)
+- **What is trusted:** github.com over HTTPS, as validated by Windows. A compromised GitHub account could publish a misleading notice; the worst it can do is show text. The file never supplies a link (the button always opens the project's releases page), nothing is downloaded or executed, and the app never installs updates.
+- **Input handling:** at most 16 KiB is read, the version must be exactly three numbers, and the notes are shown as plain text cut to 280 characters. Anything else is ignored.
+- **Exposure:** GitHub sees this PC's IP address and `Dudufiles/<version>` once a day. The request has no device ID, name or other identifier.
+- **Not covered:** a user who downloads the new version still gets an unsigned zip (SmartScreen warns); there is no signature check of the zip by the app.
+
 ### Short pairing codes (planned, M2)
 A code like `7-tulip-orbit-canvas` holds about 40 bits. It is used only as a **PAKE** password (SPAKE2 or CPace from an audited crate) between the two clients, through the rendezvous server. The PAKE yields a key that authenticates the exchange of full Endpoint IDs.
 - An attacker, including the rendezvous server, gets **one online guess per code** and learns nothing offline.
@@ -91,6 +97,7 @@ Peers are remembered by Endpoint ID, so later connections are authenticated by T
 | Rendezvous **(planned)** | Endpoint IDs, IPs, pairing timing. No file metadata |
 | Relay **(planned)** | Endpoint IDs, IPs, timing, volume |
 | Local disk | identity.key (DPAPI), `.dindu-part` files, received files with Mark of the Web |
+| GitHub (update notices on) | This PC's IP address, the app name and version, once a day |
 | Anyone on the LAN (Nearby PCs on) | The Windows PC name, the device ID (stable across networks), local IP addresses, and that the app is running |
 
 The desktop app receives events from the core over an in-process C ABI. `ticket` events contain the invitation secret and are never logged by the core or the app.

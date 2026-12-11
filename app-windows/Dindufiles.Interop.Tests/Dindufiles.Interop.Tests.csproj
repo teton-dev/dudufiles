@@ -20,6 +20,12 @@
     <ProjectReference Include="..\Dindufiles.Interop\Dindufiles.Interop.csproj" />
   </ItemGroup>
 
+  <!-- UI-free app logic, compiled here so it can be tested without the WinUI project. -->
+  <ItemGroup>
+    <Compile Include="..\Dindufiles.App\Services\WhatsNew.cs" Link="App\WhatsNew.cs" />
+    <Compile Include="..\Dindufiles.App\Services\UpdateChecker.cs" Link="App\UpdateChecker.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>

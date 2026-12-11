@@ -14,6 +14,8 @@ published by teton-dev (Microsoft Store and the release zip).
   are never stored on any server, and nobody in between can read them.
 - To connect PCs on different networks, the app uses public relay servers run by
   a third party (see "Relay servers" below). You can turn this off.
+- The release zip checks GitHub once a day for a newer version (see "Update
+  notices" below). You can turn this off. The Microsoft Store version does not.
 - We (the developer) never receive your files, file names, invitations or
   device IDs.
 
@@ -53,6 +55,22 @@ invitation code.
   or to any server because of this option.
 - If relay servers are also on, the app connects to a relay when it starts.
 
+## Update notices (release zip only, on by default)
+
+Once a day the release zip asks github.com for a small text file (`whatsnew.txt`)
+that names the newest version and what changed. If a newer version exists, the
+app shows a notice with a short summary and a link to the releases page.
+
+- GitHub receives the request, so it sees this PC's IP address and the app
+  name and version (in the standard User-Agent header). The request contains
+  nothing else about you, your device or your transfers, and nothing is sent to
+  the developer.
+- Nothing is downloaded, installed or run: you choose whether to open the link.
+- The Microsoft Store version never makes this request; the Store delivers its
+  updates.
+- To turn it off, open the connection settings in the app and switch off
+  "Update notices". GitHub's own privacy terms apply to the request.
+
 ## Relay servers
 
 Most home routers block incoming connections. So that PCs on different networks
@@ -78,8 +96,8 @@ The relay operator's own privacy terms apply to the data they handle.
 
 ## Data the app does not collect
 
-Apart from the relay servers described above (which you can turn off), the app
-contacts no server. It uses no address lookup services or cloud storage. It does
+Apart from the relay servers and update notices described above (both of which you
+can turn off), the app contacts no server. It uses no address lookup services or cloud storage. It does
 not collect usage statistics, crash reports, contacts, location or advertising
 identifiers.
 

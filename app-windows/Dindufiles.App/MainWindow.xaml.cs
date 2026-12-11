@@ -20,6 +20,10 @@ public sealed partial class MainWindow : Window
     /// <summary>WinUI throws if a second dialog is opened while one is showing.</summary>
     private readonly SemaphoreSlim _dialogTurn = new(1, 1);
     private ContentDialog? _offerDialog;
+    private readonly CancellationTokenSource _closing = new();
+    private static readonly TimeSpan UpdateCheckInterval = TimeSpan.FromDays(1);
+    private const int UpdateSummaryChars = 280;
+    private string? _noticeVersion;
 
     public MainWindow(TransferHub hub, AppSettings settings)
     {
@@ -39,6 +43,7 @@ public sealed partial class MainWindow : Window
         DownloadLimitBox.Value = ToMegabytes(_settings.DownloadLimitBytesPerSecond);
         RelaySwitch.IsOn = _settings.UseRelays;
         NearbySwitch.IsOn = _settings.LanDiscovery;
+        UpdatesSwitch.IsOn = _settings.UpdateChecks;
         _loadingLimits = false;
         _hub.NearbyPeersChanged += SendPage.SetNearbyPeers;
         _hub.IncomingRequest += OnIncomingRequest;
@@ -47,7 +52,59 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new SizeInt32(900, 760));
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         AppWindow.Closing += OnClosing;
-        Closed += (_, _) => _hub.Dispose();
+        Closed += (_, _) =>
+        {
+            _closing.Cancel();
+            _hub.Dispose();
+        };
+        UpdateLink.NavigateUri = UpdateChecker.ReleasesUrl;
+        _ = CheckForUpdateAsync();
+    }
+
+    private void OnUpdatesToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loadingLimits || UpdatesSwitch.IsOn == _settings.UpdateChecks) return;
+        _settings.UpdateChecks = UpdatesSwitch.IsOn;
+        TrySaveSettings();
+        if (_settings.UpdateChecks) _ = CheckForUpdateAsync();
+        else UpdateBar.IsOpen = false;
+    }
+
+    /// <summary>
+    /// Tells the user once per version when a newer release exists. A check that cannot
+    /// complete (offline, no release published yet, an unreadable file) is not something
+    /// the user can act on, so it ends quietly and is tried again at the next launch.
+    /// </summary>
+    private async Task CheckForUpdateAsync()
+    {
+        if (!_settings.UpdateChecks || WindowsShell.IsPackaged()) return;
+        if (_settings.LastUpdateCheck is { } last && DateTimeOffset.UtcNow - last < UpdateCheckInterval) return;
+        if (!Version.TryParse(AppInfo.Version, out var installed)) return;
+        WhatsNew latest;
+        try
+        {
+            latest = await UpdateChecker.FetchLatestAsync(
+                AppInfo.DisplayName, AppInfo.Version, UpdateChecker.WhatsNewUrl, _closing.Token);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidDataException or FormatException)
+        {
+            return;
+        }
+        _settings.LastUpdateCheck = DateTimeOffset.UtcNow;
+        TrySaveSettings();
+        if (!_settings.UpdateChecks || !latest.IsNewerThan(installed) || latest.Version.ToString() == _settings.DismissedUpdate) return;
+        _noticeVersion = latest.Version.ToString();
+        UpdateBar.Title = $"{AppInfo.DisplayName} {_noticeVersion} is available";
+        UpdateBar.Message = latest.Summary(UpdateSummaryChars);
+        UpdateBar.IsOpen = true;
+    }
+
+    private void OnUpdateBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        // Turning the setting off also closes the bar; only the user's own close dismisses.
+        if (args.Reason != InfoBarCloseReason.CloseButton || _noticeVersion is null) return;
+        _settings.DismissedUpdate = _noticeVersion;
+        TrySaveSettings();
     }
 
     /// <summary>Adds a started transfer at the top of the list.</summary>

@@ -74,6 +74,18 @@ public static partial class WindowsShell
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool FlashWindowEx(ref FlashInfo info);
 
+    [LibraryImport("kernel32.dll")]
+    private static partial int GetCurrentPackageFullName(ref uint length, nint name);
+
+    private const int AppModelErrorNoPackage = 15700;
+
+    /// <summary>True in the Microsoft Store (MSIX) build, whose updates come from the Store.</summary>
+    public static bool IsPackaged()
+    {
+        uint length = 0;
+        return GetCurrentPackageFullName(ref length, 0) != AppModelErrorNoPackage;
+    }
+
     /// <summary>Opens a folder in Explorer. Never used to open received files themselves.</summary>
     public static void OpenFolder(string path) =>
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = false });

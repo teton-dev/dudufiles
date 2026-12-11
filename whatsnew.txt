@@ -1,0 +1,7 @@
+version: 0.1.4
+
+### New
+- Update notices: once a day Dudufiles checks GitHub for a newer version and shows what changed. Turn it off under Connections.
+
+### Fixed
+- When Windows refuses a save folder, the error now names the folder and what to try, and the invitation stays valid so you can pick another folder.

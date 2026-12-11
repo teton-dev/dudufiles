@@ -28,6 +28,18 @@ public sealed class AppSettings
     /// </summary>
     public bool LanDiscovery { get; set; }
 
+    /// <summary>
+    /// Look on GitHub for a newer release (at most once a day) and say so in the window.
+    /// Contacts github.com with the app version in the User-Agent; nothing is downloaded.
+    /// </summary>
+    public bool UpdateChecks { get; set; } = true;
+
+    /// <summary>When the last successful update check ran; one check per day.</summary>
+    public DateTimeOffset? LastUpdateCheck { get; set; }
+
+    /// <summary>The newest version the user already dismissed a notice for.</summary>
+    public string? DismissedUpdate { get; set; }
+
     // Same base as the core's identity path (crates/dindu-core identity::default_path),
     // which reads %APPDATA%; GetFolderPath would ignore an overridden APPDATA.
     private static string FilePath => Path.Combine(

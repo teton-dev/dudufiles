@@ -29,6 +29,14 @@ if (-not $Version) {
     $Version = $m.Matches[0].Groups[1].Value
 }
 
+# The in-app update notice reads whatsnew.txt from the published release: it must
+# describe the version being packaged (attach it to the GitHub release as an asset).
+$whatsNewFile = Join-Path $repo 'whatsnew.txt'
+$whatsNewHead = Get-Content $whatsNewFile -TotalCount 1
+if ($whatsNewHead -notmatch "^\s*version:\s*$([regex]::Escape($Version))\s*$") {
+    throw "whatsnew.txt must start with 'version: $Version' (found '$whatsNewHead')"
+}
+
 $name = "$BrandName-$Version-win-x64"
 $dist = Join-Path $repo 'dist'
 $stage = Join-Path $dist $name
