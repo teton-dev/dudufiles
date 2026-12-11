@@ -168,6 +168,33 @@ fn check_space(manifest: &Manifest, opts: &ReceiveOptions) -> Result<()> {
     Ok(())
 }
 
+/// Names the destination folder in a failure to prepare it. Windows reports a
+/// refusal as a bare "Access is denied. (os error 5)", which says neither which
+/// folder nor what to do about it.
+fn explain_destination(e: anyhow::Error, dest: &Path) -> anyhow::Error {
+    let denied = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    });
+    if denied {
+        e.context(format!(
+            "Windows refused access to {}. Nothing was saved. Choose a folder you can \
+             write to (Controlled folder access in Windows Security blocks programs it \
+             does not know from folders such as Documents and Desktop), then try again \
+             (an invitation code you were given still works)",
+            dest.display()
+        ))
+    } else {
+        e.context(format!(
+            "cannot save into {}. Nothing was saved. Choose another folder or check \
+             the conflict setting, then try again (an invitation code you were given \
+             still works)",
+            dest.display()
+        ))
+    }
+}
+
 /// Adds advice to a failure caused by the drive filling up while receiving.
 fn explain_full_disk(e: anyhow::Error) -> anyhow::Error {
     let full = e.chain().any(|cause| {
@@ -507,18 +534,16 @@ where
         let (m, o) = (manifest.clone(), opts.clone());
         tokio::task::spawn_blocking(move || {
             check_space(&m, &o)?;
-            Plan::build(m, &o)
+            Plan::build(m, &o).map_err(|e| explain_destination(e, &o.dest))
         })
         .await?
     };
     let plan = match build {
         Ok(p) => Arc::new(p),
         Err(e) => {
-            // `Decline` ends the invitation. Lack of space is not a refusal, so
-            // only close: the sender keeps the invitation open for another try.
-            if !e.is::<InsufficientSpace>() {
-                let _ = proto::write_msg(&mut cs, &ClientMsg::Decline).await;
-            }
+            // `Decline` would end the invitation. A folder or drive that cannot
+            // take the files is not a refusal, so only close: the sender keeps
+            // the invitation open and the receiver can try another folder.
             conn.close(codes::CANCELLED.into(), b"cannot write");
             return Err(e);
         }

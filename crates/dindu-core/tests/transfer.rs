@@ -321,6 +321,87 @@ async fn download_that_cannot_fit_writes_nothing_and_keeps_the_invitation() {
     ));
 }
 
+/// A destination Windows (or our own junction check) refuses is reported with
+/// the folder named, and does not use up the one-time invitation.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwritable_destination_names_the_folder_and_keeps_the_invitation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pack = tmp.path().join("pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("f.txt"), b"contents").unwrap();
+    let blocked = tmp.path().join("blocked");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    // The offered folder "pack" would land on a junction: refused.
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(blocked.join("pack"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink failed");
+
+    let p = pair(Duration::from_secs(60)).await;
+    let lm = Arc::new(manifest::build(&[pack], manifest::DEFAULT_CHUNK_SIZE).unwrap());
+    let (events, mut sender_events) = tokio::sync::mpsc::unbounded_channel();
+    let serving = tokio::spawn({
+        let (sender, ticket) = (p.sender.clone(), p.ticket.clone());
+        async move {
+            send::serve_once(
+                &sender,
+                lm,
+                &ticket,
+                SendOptions::default(),
+                Arc::new(Progress::default()),
+                Some(events),
+            )
+            .await
+        }
+    });
+    let attempt = async |dest: &Path| {
+        recv::receive(
+            &p.receiver,
+            &p.ticket,
+            ReceiveOptions::new(dest),
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+            async |_| true,
+        )
+        .await
+    };
+
+    let err = format!("{:#}", attempt(&blocked).await.unwrap_err());
+    assert!(
+        err.contains("Windows refused access to") && err.contains("blocked"),
+        "{err}"
+    );
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+    // The sender sees a lost connection, not a refusal, so the code still works
+    // for a folder that can take the files.
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), sender_events.recv())
+            .await
+            .expect("sender never noticed")
+            .expect("invitation ended");
+        if matches!(event, send::SendEvent::ConnectionFailed { .. }) {
+            break;
+        }
+    }
+    let good = tmp.path().join("good");
+    attempt(&good).await.unwrap();
+    assert_eq!(
+        std::fs::read(good.join("pack").join("f.txt")).unwrap(),
+        b"contents"
+    );
+    assert!(matches!(
+        serving.await.unwrap().unwrap(),
+        SendOutcome::Completed { .. }
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decline_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
