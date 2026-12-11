@@ -56,6 +56,40 @@ pub fn write_all_at(f: &std::fs::File, mut data: &[u8], mut offset: u64) -> std:
     Ok(())
 }
 
+/// Bytes the current user may still write under `dir` (quotas included), or
+/// `None` where there is no way to ask. `dir` need not exist yet.
+pub fn free_space(dir: &Path) -> io::Result<Option<u64>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let absolute = std::path::absolute(dir)?;
+        let existing = absolute
+            .ancestors()
+            .find(|p| p.is_dir())
+            .ok_or(io::ErrorKind::NotFound)?;
+        // The trailing separator is required for network share roots.
+        let path = verbatim_wide(&existing.join(""))?;
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(free))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(None)
+    }
+}
+
 /// Suffix for in-progress files.
 pub const PART_SUFFIX: &str = ".dindu-part";
 
@@ -334,6 +368,15 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!outside.join("x").exists());
         assert!(dirs.ensure(&["ok".into(), "sub".into()]).unwrap().is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_of_a_folder_that_does_not_exist_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("not").join("created");
+        assert!(free_space(&missing).unwrap().unwrap() > 0);
+        assert!(!missing.exists());
     }
 
     #[cfg(windows)]

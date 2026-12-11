@@ -59,7 +59,7 @@ iroh features used: `tls-ring` only (default features are off, so no portmapper 
 - **Not implemented (follow-up):** a "relay for connection setup only" mode that holds file data until a direct path exists (the earlier design's second switch). Today, with relays on, file data may flow over the relay when no direct path exists; the UI shows it.
 
 ## 4. Pairing
-- **M1 (done): invitation tickets.** `dindu1…` contains a base32 postcard payload {sender EndpointAddr (Ed25519 ID + direct addresses), 128-bit random secret, expiry}.
+- **M1 (done): invitation tickets.** `dindu1…` is base64url of: 128-bit random secret, then {sender Ed25519 ID, expiry, relay, direct addresses} XORed with a BLAKE3 keystream derived from the secret, then a 2-byte check. Default relays are stored as a one-byte index; IPv6 link-local is left out and at most one other IPv6 address is kept. The mask is not a protection (the code carries the secret); it makes successive invitations look unrelated. The check turns a cut-off or altered paste into a clear error. About 110 characters with a relay.
   - The receiver authenticates the sender because TLS proves possession of the ID key in the ticket. A MITM would need the sender's private key.
   - The sender authenticates the receiver by checking the secret (constant-time compare). Failed attempts are capped, and the ticket is one-time and expiring.
 - **M2: short human-readable codes**, for example `7-tulip-orbit-canvas`. A code is too short to carry a key, so it must be combined with a **PAKE** (SPAKE2 or CPace, from an audited crate). The PAKE runs over the rendezvous server and yields a shared key that authenticates the exchange of full endpoint IDs. Offline guessing is impossible, and online guessing gets one try per code. The rendezvous server cannot MITM without winning the PAKE.
@@ -116,7 +116,7 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | blake3 | fast SIMD hashing for chunk integrity |
 | postcard + serde | compact, bounded binary encoding for control messages |
 | windows-sys | DPAPI, MoveFileExW (no-replace rename), file attributes |
-| data-encoding | base32 tickets |
+| data-encoding | base64url tickets |
 | rand | CSPRNG secrets (OsRng-backed) |
 | thiserror / anyhow / tracing | errors and logging |
 | clap | CLI |

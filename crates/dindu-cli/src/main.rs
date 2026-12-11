@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use dindu_core::{
     CancellationToken, Progress, SecretKey,
     fsutil::ConflictPolicy,
-    identity, manifest,
+    human_bytes, identity, manifest,
     net::{self, NetConfig},
     rate::{self, RateLimiter},
     recv::{self, OfferSummary, ReceiveOptions},
@@ -443,21 +443,6 @@ fn spawn_progress(p: Arc<Progress>, verb: &'static str) -> tokio::task::JoinHand
             );
         }
     })
-}
-
-fn human_bytes(n: u64) -> String {
-    const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.2} {}", U[i])
-    }
 }
 
 async fn bench_cmd(

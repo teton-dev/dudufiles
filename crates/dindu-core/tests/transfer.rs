@@ -261,6 +261,64 @@ async fn never_overwrites_existing_files() {
     assert_eq!(std::fs::read(dest.join("report.txt")).unwrap(), b"precious");
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_that_cannot_fit_writes_nothing_and_keeps_the_invitation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("huge.bin");
+    std::fs::write(&src, b"x").unwrap();
+    let mut share = manifest::build(&[src], 1024 * 1024).unwrap();
+    share.manifest.entries[0].size = 1 << 60; // more than any drive holds
+    let p = pair(Duration::from_secs(60)).await;
+    let (events, mut sender_events) = tokio::sync::mpsc::unbounded_channel();
+    let serving = tokio::spawn({
+        let (sender, ticket) = (p.sender.clone(), p.ticket.clone());
+        async move {
+            send::serve_once(
+                &sender,
+                Arc::new(share),
+                &ticket,
+                SendOptions::default(),
+                Arc::new(Progress::default()),
+                Some(events),
+            )
+            .await
+        }
+    });
+    let dest = tmp.path().join("dest");
+    let attempt = async |approve: bool| {
+        recv::receive(
+            &p.receiver,
+            &p.ticket,
+            ReceiveOptions::new(&dest),
+            Arc::new(Progress::default()),
+            CancellationToken::new(),
+            async move |_| approve,
+        )
+        .await
+    };
+
+    let err = attempt(true).await.unwrap_err();
+    assert!(err.is::<recv::InsufficientSpace>(), "{err:#}");
+    assert!(!dest.exists(), "nothing may be created");
+
+    // The sender sees a lost connection, not a refusal: the code still works.
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), sender_events.recv())
+            .await
+            .expect("sender never noticed")
+            .expect("invitation ended");
+        if matches!(event, send::SendEvent::ConnectionFailed { .. }) {
+            break;
+        }
+    }
+    assert!(!attempt(false).await.unwrap().accepted);
+    assert!(matches!(
+        serving.await.unwrap().unwrap(),
+        SendOutcome::Declined { .. }
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decline_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();

@@ -21,6 +21,22 @@ pub(crate) const PIPELINE_DEPTH: usize = 4;
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 pub use tokio_util::sync::CancellationToken;
 
+/// A byte count for people: "512 B", "1.50 GiB".
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.2} {}", UNITS[i])
+    }
+}
+
 /// Returned (inside `anyhow::Error`) when the caller cancelled an operation.
 /// Distinguish it with `err.is::<Cancelled>()`.
 #[derive(Debug, Clone, Copy, thiserror::Error)]

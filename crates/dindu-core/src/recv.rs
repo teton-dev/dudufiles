@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 use crate::{
     Cancelled, PIPELINE_DEPTH, Progress,
     fsutil::{self, ConflictPolicy, SafeDirs, write_all_at},
+    human_bytes,
     manifest::{EntryKind, Manifest, system_time},
     net::{PathKind, path_kind, watch_path},
     proto::{
@@ -89,6 +90,92 @@ pub struct ReceiveReport {
     pub skipped: Vec<PathBuf>,
     pub bytes: u64,
     pub elapsed: Duration,
+}
+
+/// Smallest space a non-empty file normally takes (the default NTFS cluster).
+const ALLOCATION_UNIT_BYTES: u64 = 4096;
+
+/// Returned (inside `anyhow::Error`) when an accepted download cannot fit on the
+/// destination drive. Nothing has been written, and the invitation stays open.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "not enough free space in {}: this download needs {} but only {} is free. \
+     Nothing was saved. Free up space or choose another folder, then use the same \
+     invitation again",
+    dest.display(),
+    human_bytes(*needed_bytes),
+    human_bytes(*free_bytes)
+)]
+pub struct InsufficientSpace {
+    pub dest: PathBuf,
+    pub needed_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Disk space the files to be written will take. Files that `Skip` leaves alone
+/// do not count.
+fn required_bytes(manifest: &Manifest, dest: &Path, conflict: ConflictPolicy) -> Result<u64> {
+    let mut total = 0u64;
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File)
+    {
+        if conflict == ConflictPolicy::Skip {
+            let (name, parents) = e.path.split_last().expect("validated non-empty");
+            let dir = parents.iter().fold(dest.to_owned(), |d, c| d.join(c));
+            if fsutil::resolve_target(&dir, name, conflict, &HashSet::new())?.is_none() {
+                continue;
+            }
+        }
+        let on_disk = e
+            .size
+            .div_ceil(ALLOCATION_UNIT_BYTES)
+            .saturating_mul(ALLOCATION_UNIT_BYTES);
+        total = total.saturating_add(on_disk);
+    }
+    Ok(total)
+}
+
+/// Fails before anything is created if the download cannot fit. Only a snapshot:
+/// the drive can still fill up while receiving.
+fn check_space(manifest: &Manifest, opts: &ReceiveOptions) -> Result<()> {
+    let free_bytes = match fsutil::free_space(&opts.dest) {
+        Ok(Some(free)) => free,
+        Ok(None) => return Ok(()),
+        // Some network drives cannot answer; writing still reports a full disk.
+        Err(e) => {
+            warn!("could not check free disk space: {e}");
+            return Ok(());
+        }
+    };
+    let needed_bytes = required_bytes(manifest, &opts.dest, opts.conflict)?;
+    if needed_bytes > free_bytes {
+        return Err(InsufficientSpace {
+            dest: opts.dest.clone(),
+            needed_bytes,
+            free_bytes,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Adds advice to a failure caused by the drive filling up while receiving.
+fn explain_full_disk(e: anyhow::Error) -> anyhow::Error {
+    let full = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+    });
+    if full {
+        e.context(
+            "the destination drive filled up while receiving. Free up space or choose \
+             another folder, then use the same invitation again",
+        )
+    } else {
+        e
+    }
 }
 
 struct Slot {
@@ -370,12 +457,20 @@ where
     // Directory creation and existence checks are blocking filesystem work.
     let build = {
         let (m, o) = (manifest.clone(), opts.clone());
-        tokio::task::spawn_blocking(move || Plan::build(m, &o)).await?
+        tokio::task::spawn_blocking(move || {
+            check_space(&m, &o)?;
+            Plan::build(m, &o)
+        })
+        .await?
     };
     let plan = match build {
         Ok(p) => Arc::new(p),
         Err(e) => {
-            let _ = proto::write_msg(&mut cs, &ClientMsg::Decline).await;
+            // `Decline` ends the invitation. Lack of space is not a refusal, so
+            // only close: the sender keeps the invitation open for another try.
+            if !e.is::<InsufficientSpace>() {
+                let _ = proto::write_msg(&mut cs, &ClientMsg::Decline).await;
+            }
             conn.close(codes::CANCELLED.into(), b"cannot write");
             return Err(e);
         }
@@ -388,7 +483,7 @@ where
         // run_transfer returns only after every writer has stopped.
         let p = plan.clone();
         let _ = tokio::task::spawn_blocking(move || p.cleanup()).await;
-        return Err(e);
+        return Err(explain_full_disk(e));
     }
 
     proto::write_msg(&mut cs, &ClientMsg::Done).await?;
@@ -610,4 +705,50 @@ fn write_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{DEFAULT_CHUNK_SIZE, Entry};
+
+    fn file(name: &str, size: u64) -> Entry {
+        Entry {
+            path: vec![name.into()],
+            kind: EntryKind::File,
+            size,
+            mtime_ms: None,
+        }
+    }
+
+    #[test]
+    fn required_space_rounds_up_and_ignores_skipped_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("have.bin"), b"x").unwrap();
+        let m = Manifest {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            entries: vec![
+                file("have.bin", 10_000),
+                file("new.bin", 1),
+                file("empty", 0),
+            ],
+        };
+        let need = |c| required_bytes(&m, tmp.path(), c).unwrap();
+        assert_eq!(need(ConflictPolicy::Skip), 4096);
+        assert_eq!(need(ConflictPolicy::Rename), 3 * 4096 + 4096);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_disk_errors_get_advice() {
+        const ERROR_DISK_FULL: i32 = 112;
+        let full = anyhow::Error::from(std::io::Error::from_raw_os_error(ERROR_DISK_FULL))
+            .context("writing a part file");
+        assert!(format!("{:#}", explain_full_disk(full)).contains("filled up"));
+        let other = anyhow!("integrity check failed");
+        assert_eq!(
+            format!("{:#}", explain_full_disk(other)),
+            "integrity check failed"
+        );
+    }
 }

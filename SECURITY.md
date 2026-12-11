@@ -77,7 +77,7 @@ Peers are remembered by Endpoint ID, so later connections are authenticated by T
 ## 7. Metadata exposure
 | Party | Sees |
 |---|---|
-| Peer | Your IP addresses (all local candidate addresses are in the ticket), Endpoint ID, file names, sizes, mtimes of offered files |
+| Peer | Your IP addresses (every local IPv4 address and at most one IPv6 address are in the ticket), Endpoint ID, file names, sizes, mtimes of offered files |
 | Network operator | That you use QUIC/UDP, peer IPs, timing and volume. Not file names or contents |
 | Rendezvous **(planned)** | Endpoint IDs, IPs, pairing timing. No file metadata |
 | Relay **(planned)** | Endpoint IDs, IPs, timing, volume |
@@ -109,7 +109,7 @@ There is no telemetry, analytics or advertising. Logs never contain keys, secret
 ## 9. Known limitations
 - TOCTOU between the reparse-point check and file creation if a *local* attacker can modify the destination tree. A fix with handle-relative creation is planned (M6).
 - No fuzzing yet (planned).
-- The ticket exposes all local interface addresses to the recipient.
+- The ticket exposes every local IPv4 address (and at most one IPv6 address) to the recipient. Its masking only varies how codes look; anyone holding a code can read it.
 - Sender-side symlinks and junctions are skipped, not followed.
 - Running as administrator is not required and not recommended.
 

@@ -28,6 +28,9 @@ implemented **and** tested. Label each test result as *unit*, *integration (in-p
 Source is hosted in the **private** GitHub repository `teton-dev/dindufiles` (first push 2026-12-10).
 Making it public falls under the naming rule above.
 
+2026-12-10: shorter invitation codes and a free-space check for downloads (§4.6), and a Codex
+review whose findings are open (§9.4).
+
 | Milestone | Status |
 |---|---|
 | M0: Research and architecture | **Done**. Decisions are in `ARCHITECTURE.md`. The raw-network baseline has not been run (no second host or iperf3, see §6.2). |
@@ -150,6 +153,12 @@ Reported problem: a receiver in another part of the country could not connect, a
 - [ ] **Not verified:** two different networks / real NATs (needs a second site), symmetric NAT (relay-only throughput), the app GUI with relays (covered through FFI and C# builds only), and the Store build with relays.
 - [ ] Follow-ups: "relay for setup only" mode; optional self-hosted relay (M5); consider showing the relay region.
 
+### 4.6 Shorter invitations and disk space (2026-12-10)
+- [x] New invitation format (`ticket.rs`, same `dindu1` prefix, so codes from earlier builds are rejected as "different app version"). Measured on this PC with the CLI: **195 → 109 characters** with a relay (3 IPv4 addresses), **122 → 98** direct-only (2 IPv4). Codes from one device now share only the prefix (masking; the truly random part is still the 16-byte secret, and the 32-byte device ID is fixed). **U**, real CLI transfers on one machine, both real-relay tests.
+- [x] An accepted download that cannot fit fails before anything is created, naming the folder and the sizes; the invitation stays open. Free space is queried with `GetDiskFreeSpaceExW`; files skipped by the Skip policy do not count. **U, I** (the test offers a 1 EiB declared size; no genuinely full drive was tried).
+- [x] A drive that fills up while receiving adds advice to the error. **U** (synthetic `ERROR_DISK_FULL`).
+- Not covered: other running transfers competing for the same space, and FAT32's 4 GiB per-file limit.
+
 ## 5. Known bugs and limitations
 - With relays on, connections across home routers rely on n0's public relays (third-party infrastructure, no SLA; they see IPs, endpoint IDs and traffic volume). Hole punching fails on some networks (e.g. symmetric NAT on both ends); the transfer then runs over the relay, which can be much slower. With "direct only", peers must be directly reachable. The Windows Firewall prompts on first `send`.
 - The relay connection is made at the first transfer and kept until the app closes.
@@ -160,7 +169,7 @@ Reported problem: a receiver in another part of the country could not connect, a
 - Directory symlinks and junctions on the **sender** side are skipped, not followed (by design).
 - TOCTOU: a local attacker on the receiving machine who can swap a directory for a junction between the check and the create could redirect writes (R-04).
 - Ticket expiry uses the sender's clock.
-- The ticket exposes every local interface address to the recipient (privacy, documented in `SECURITY.md`).
+- The ticket exposes every local IPv4 address and one IPv6 address to the recipient (privacy, documented in `SECURITY.md`).
 
 ---
 
@@ -232,6 +241,8 @@ See `SECURITY.md`. Open items:
 | 2026-11-25 | CLI `send` with relays | invitation lists the public IPv4, the relay (usw1-1) and LAN addresses |
 | 2026-11-25 | Trimmed release build, UI Automation: set a 4 MB/s download limit in the header flyout, then two simultaneous receives from two CLI senders | passed: limit label and settings.json updated; two offer cards; both transfers running at once; both completed in 6.0 s (24 MiB at 4 MiB/s), byte-identical; test folders in Downloads removed |
 | 2026-11-25 | `cargo audit` | 0 vulnerabilities; 11 warnings: `heapless 0.7.17` unsound ×9 and `atomic-polyfill` unmaintained, both via `postcard` (also used by iroh-relay); `chrono` unmaintained (transitive). See R-14. |
+| 2026-12-10 | `cargo fmt --all`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` | clean; 66 passed (1 + 40 + 18 + 7), 3 ignored |
+| 2026-12-10 | Both real-relay tests (`--ignored`), `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | relay tests passed; build 0 warnings; 5 passed |
 
 ---
 
@@ -293,7 +304,7 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | R-27 | Low | M4 | UX | Cancel racing completion: a cancel that lands as the last file finishes reports "cancelled" although everything was saved. The sender's file count stays 0 until completion. The app has no field for extra sender addresses (FFI supports it). | Misleading status. | Report "completed" when all files are finalized. Count sender files per finished file. Add an "Advanced: sender address" field. |
 | R-28 | Low (Release config now built and run via the package script; solution file still missing) | M7 | Build | The Release configuration of the app (with the `cargo build --release` step in the csproj) has never been built or run, and there is no solution file. | Release packaging untested. | Add `app-windows/Dindufiles.slnx` and a Release build to the checks. |
 | R-29 | High (before public release) | M7 | Legal/Distribution | (a) **Resolved 2026-11-25:** the owner chose **MIT** only; `LICENSE` (Copyright (c) 2026 teton-dev) ships as LICENSE.txt in the zip and the exe carries the copyright. (b) **Open:** THIRD-PARTY-LICENSES.txt lists names, versions and SPDX ids only; MIT/Apache/ISC/BSD require the license texts and copyright notices. (c) **Open:** the binaries are not code-signed. Free options researched 2026-11-25: Microsoft Store (free individual registration; the Store signs MSIX packages, which needs MSIX packaging and Store distribution); SignPath Foundation (free for OSS; needs a public repo, a single OSI license, CI-built artifacts such as GitHub Actions, and MFA; the publisher shown is SignPath Foundation; whether the bundled Microsoft runtimes are accepted is unverified); a self-signed certificate (no SmartScreen benefit for other users). Paid: Azure Artifact Signing. | Unsigned builds trigger SmartScreen warnings; incomplete notices don't meet third-party license terms. | Owner picks a signing route. Generate full notices (for example cargo-about plus NuGet license texts). |
-| R-13 | Low | M4 | Privacy | The ticket includes all local addresses, including link-local and VPN. | Reveals network topology to the recipient. | Option to restrict advertised interfaces. |
+| R-13 | Low | M4 | Privacy | The ticket includes all local IPv4 addresses (including link-local and VPN) and one IPv6 address. | Reveals network topology to the recipient. | Option to restrict advertised interfaces. |
 
 ### 9.3 Missing regression tests
 | ID | Priority | Test |
@@ -308,3 +319,31 @@ Scope: all of `crates/` at the end of M1. Severity reflects potential impact; pr
 | T-09 | Medium | Commit an automated GUI smoke test (UI Automation: receive, send, cancel, close) so the **G**-level checks in §4.1 are reproducible. Folder pickers need the keyboard path: their bottom bar isn't exposed to UIA. |
 | T-10 | Low | C# test for `Cancel` mid-transfer and for `Respond(false)` through P/Invoke (covered in Rust only). |
 | T-07 | Low | `Reject(Expired)` path when expiry happens between accept and Hello (needs an injectable clock). |
+
+### 9.4 Codex review (2026-12-10, open)
+Codex CLI 0.169.0, read-only, on a snapshot of `7fa3637`. Each item below was checked
+against the code by reading it; none was reproduced at run time. Severity is as recorded
+here; Codex rated CX-03 and CX-17 High and CX-13 Medium.
+
+| ID | Severity | Issue | Smallest fix |
+|---|---|---|---|
+| CX-01 | High | `Plan` reserves final names but not part names, and `cleanup` deletes any unfinished slot's part path. Two receives of the same name into one folder (or an offer holding `a` and `a.dindu-part`) can delete the other's file. | Delete only part files this transfer created; reserve part names or make them unique. |
+| CX-02 | Medium | The fifth bad secret revokes a snapshot of waiting invitations up to 5 s later, so one claimed meanwhile is cut off mid-transfer. | Mark revoked under the registry lock. |
+| CX-03 | Medium | CLI `bench` removes an existing `<dir>/received` folder. | Use a fresh directory of its own. |
+| CX-04 | Medium | Cancel is not checked while zero-length files are finalized. | Check the cancel flag per file. |
+| CX-05 | Medium | The sender reports every offered file as sent even when the receiver skipped them. | Send counts with `Done`, or drop the claim. |
+| CX-06 | Medium | A 255-character file name cannot be received: the part suffix exceeds the NTFS limit. | Short independent part names. |
+| CX-07 | Medium | An unreadable `settings.json` silently turns relays back on. | Report it and fall back to direct-only. |
+| CX-08 | Medium | Mark of the Web failures are only logged, while the UI promises the mark. | Surface a warning. |
+| CX-09 | Medium | Part-file deletion errors are ignored while the UI says files were removed. | Report leftovers. |
+| CX-10 | Medium | `wrong_peer_identity_fails_tls` drops the server handshake and accepts a timeout, so it can pass without testing identity. | Await the handshake; add a positive control. |
+| CX-11 | Medium | A cancelled send keeps scanning folders on its blocking thread, outside the operation cap. | Cancellable manifest build. |
+| CX-12 | Low | CLI speed display underflows when progress restarts after a reconnect. | Reset the baseline. |
+| CX-13 | Low | CLI Ctrl-C at the accept prompt can wait for the blocked console read. | Read on a detached thread. |
+| CX-14 | Low | A rate-limit refund does not shorten waits already computed. | Recompute while waiting. |
+| CX-15 | Low | The app calls every skipped source item "links or unsupported names". | Pass the reasons through. |
+| CX-16 | Low (perf, estimate) | `write_msg` copies the whole message to prefix its length. | Reserve the prefix in one buffer. |
+| CX-17 | Low | `Plan::work` queues every chunk request up front. The free-space check now rejects absurd sizes; unbounded only if that query fails. | Generate requests lazily. |
+
+Codex's feature suggestions: verified resume (R-05, L), a full offer listing (R-24, M),
+remembering the download folder and conflict choice (S).
