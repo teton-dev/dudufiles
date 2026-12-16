@@ -23,6 +23,7 @@ crates/
     recv.rs            receiver: approval, plan, pipelined verified writes, finalize/cleanup
   dindu-cli/           `dindu` binary: id / send / receive / bench
   dindu-ffi/           C ABI (cdylib + rlib) over dindu-core for the desktop app (§10)
+  dindu-chat/          `dindu-chat`: encrypted chat, files and shared memory for two paired agents (§5c)
 app-windows/
   Dindufiles.Interop/        P/Invoke + SafeHandle wrapper; builds and ships dindu_ffi.dll
   Dindufiles.Interop.Tests/  xunit: real transfers through P/Invoke
@@ -96,6 +97,16 @@ Lets one PC send to another on the same network without an invitation code.
 - A lost connection ends a pushed send, because the receiver holds no code to reconnect with. A pushed receive is bounded (30 s to present the offer, 15 min to answer) and is listed in the app only once the offer arrives.
 - Any receive now ends if the sender closes the connection while the user is still deciding.
 
+## 5c. Agent chat (`dindu-chat`, 2026-12-15)
+A separate binary for two paired agents (e.g. two Claude Code sessions run by different people) to exchange messages, files and per-project shared memory. Usage: `crates/dindu-chat/README.md`; risks: `SECURITY.md` §5.
+- **Same endpoint as transfers.** `send::Server::set_protocol_handler(alpn, handler)` hands connections that negotiate `dindufiles/chat/1` to the chat, from any address and also while no invitation is open, so there is still one accept loop per endpoint. The server builds the endpoint's ALPN list in one place (`update_alpns`) from what is enabled (transfers, push, one extra protocol).
+- **Pairing** reuses invitation tickets: `pair` shows a code, `join` presents its secret in `Pair`; TLS authenticates the inviter, the secret the joiner, and both store the other's ID in `peer.json`. Afterwards every chat connection whose `remote_id()` is not the stored ID is closed before anything is read.
+- **Two connections, one per direction.** Each daemon dials the peer and sends only its own requests on that connection; it answers the peer's requests on the connection it accepted. No tie-break rule is needed and a stale address on one side does not block the other. Each request is one bi-stream (request, then one reply), handled in order; framing and caps are `proto`'s (512 KiB per message). The dialer's first request is `Hello{addr}`, which refreshes the stored peer address.
+- **Agent interface: files, not a socket.** An agent is turn-based, so the long-lived `run` daemon owns the network and the short commands talk to it through the chat folder: `outbox/` (one JSON file per item, sent in name order, removed on delivery), `inbox.jsonl` (appended only by the daemon) with `inbox.cursor`, `status.json`, and `network.lock` (an OS file lock held by run, pair and join). `wait` polls the inbox, so an agent can run it in the background and be woken when it exits. No store-and-forward: items wait in the sender's outbox until both daemons run.
+- **Files** use the normal transfer protocol: the sender opens a one-time invitation (1 h) on its server and sends its secret in `Files`; the receiver runs `recv::receive` into `files/<project>/` (same path checks, no overwrite, verified chunks, MOTW). Up to `--auto-accept-mib` (256) it fetches at once; above that the offer waits for `accept`. The approve callback refuses an offer larger than announced.
+- **Shared memory** (`memory.rs`): per project a last-writer-wins map; each entry has a Lamport clock and author ID and the larger `(clock, author)` wins, deletions are tombstones. Clocks above `MAX_CLOCK` (2^48) are refused, and entries from the peer must carry the peer's ID as author. Sync is anti-entropy: every 2 s each daemon sends a project's digest (name, clock, author) when it changed since the peer last saw it, the peer answers `Want(names)`, and the entries follow in batches. `memory.json` is the source of truth (an OS file lock serialises the CLI and the daemon); `memory/<name>.md` is a rewritten view.
+- The chat has its own identity file in its own folder, so it never runs a second endpoint with the desktop app's ID (PLAN R-26).
+
 ## 6. Desktop UI (M4, first slice built)
 **WinUI 3 (Windows App SDK 1.8) in C# on .NET 10**, unpackaged (`WindowsPackageType=None`), calling `dindu-core` through a hand-written C ABI (`dindu-ffi`, §10).
 - Unpackaged means no MSIX or Store tooling is needed to build or run. It does require the **Windows App Runtime 1.8** on the machine (present here; the installer must bundle or bootstrap it, M7).
@@ -133,7 +144,7 @@ The device Ed25519 secret key is stored in `%APPDATA%\Dindufiles\identity.key`, 
 | thiserror / anyhow / tracing | errors and logging |
 | clap | CLI |
 | tokio-util | `CancellationToken` for operation cancellation (already a transitive dependency of iroh; no new crate) |
-| serde_json (ffi only) | JSON events across the C ABI; C# reads them with System.Text.Json. Postcard would need a second decoder in C#. |
+| serde_json (ffi, chat) | JSON events across the C ABI; C# reads them with System.Text.Json. Postcard would need a second decoder in C#. In `dindu-chat`, the agent-readable files in the chat folder. |
 | Microsoft.WindowsAppSDK.WinUI / .Runtime 1.8 (C#) | WinUI 3; component packages instead of the metapackage, to avoid shipping AI/ML runtimes |
 | xunit, Microsoft.NET.Test.Sdk (C#, test only) | interop tests |
 | tempfile (dev) | tests |

@@ -1,0 +1,26 @@
+[package]
+name = "dindu-chat"
+description = "Encrypted peer-to-peer chat, file sending and shared project memory for two paired agents, on the Dindufiles core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "dindu-chat"
+path = "src/main.rs"
+
+[dependencies]
+dindu-core = { path = "../dindu-core" }
+iroh.workspace = true
+tokio.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde_json = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

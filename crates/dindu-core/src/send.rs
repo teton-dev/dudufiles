@@ -129,6 +129,12 @@ impl PushRequest {
 /// Decides, without blocking, whether to take a push.
 pub type PushHandler = Arc<dyn Fn(PushRequest) -> PushReply + Send + Sync>;
 
+/// Takes over a connection of another application protocol (see
+/// [`Server::set_protocol_handler`]). Called once the QUIC/TLS handshake is done,
+/// so `conn.remote_id()` is authenticated; the handler must decide whether that
+/// peer is allowed. Must not block: spawn any work.
+pub type ConnHandler = Arc<dyn Fn(Connection) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
     Completed { peer: EndpointId },
@@ -181,6 +187,8 @@ struct Inner {
     registry: Mutex<Registry>,
     pending: AtomicUsize,
     push: Mutex<Option<PushHandler>>,
+    /// Another protocol served on this endpoint, by ALPN, from any address.
+    protocol: Mutex<Option<(&'static [u8], ConnHandler)>>,
 }
 
 /// Serves any number of invitations on one endpoint. Dropping it stops the
@@ -212,6 +220,7 @@ impl Server {
             registry: Mutex::new(Registry::default()),
             pending: AtomicUsize::new(0),
             push: Mutex::new(None),
+            protocol: Mutex::new(None),
         });
         let accept_loop = tokio::spawn(accept_loop(endpoint.clone(), inner.clone()));
         Self {
@@ -228,11 +237,27 @@ impl Server {
     /// Accepts pushes from the local network with `handler`, or stops accepting
     /// them. Without a handler the endpoint does not even offer the protocol.
     pub fn set_push_handler(&self, handler: Option<PushHandler>) {
+        *self.inner.push.lock().unwrap() = handler;
+        self.update_alpns();
+    }
+
+    /// Hands every connection that negotiates `alpn` to `handler`, from any
+    /// address and also while no invitation is open; `None` stops it. One extra
+    /// protocol at a time. Its connections share the pending-handshake cap.
+    pub fn set_protocol_handler(&self, alpn: &'static [u8], handler: Option<ConnHandler>) {
+        *self.inner.protocol.lock().unwrap() = handler.map(|h| (alpn, h));
+        self.update_alpns();
+    }
+
+    /// The one place the endpoint's ALPN list is built, from what is enabled.
+    fn update_alpns(&self) {
         let mut alpns = vec![proto::ALPN.to_vec()];
-        if handler.is_some() {
+        if self.inner.push.lock().unwrap().is_some() {
             alpns.push(proto::PUSH_ALPN.to_vec());
         }
-        *self.inner.push.lock().unwrap() = handler;
+        if let Some((alpn, _)) = &*self.inner.protocol.lock().unwrap() {
+            alpns.push(alpn.to_vec());
+        }
         self.endpoint.set_alpns(alpns);
     }
 
@@ -329,8 +354,10 @@ async fn accept_loop(endpoint: Endpoint, inner: Arc<Inner>) {
         let idle = inner.registry.lock().unwrap().open.is_empty();
         let may_push =
             inner.push.lock().unwrap().is_some() && local_source(&incoming.remote_addr()).is_some();
-        // Nothing is offered and no push can come: don't even complete a handshake.
-        if (idle && !may_push)
+        let other_protocol = inner.protocol.lock().unwrap().is_some();
+        // Nothing is offered and no push or other protocol can come: don't even
+        // complete a handshake.
+        if (idle && !may_push && !other_protocol)
             || inner.pending.load(Ordering::Acquire) >= inner.opts.max_pending_handshakes
         {
             debug!(idle, "refusing incoming connection");
@@ -468,6 +495,13 @@ async fn authenticate(
     let conn = incoming.accept()?.await?;
     if conn.alpn() == proto::PUSH_ALPN {
         receive_push(conn, from, inner).await?;
+        return Ok(None);
+    }
+    let protocol = inner.protocol.lock().unwrap().clone();
+    if let Some((alpn, handler)) = protocol
+        && conn.alpn() == alpn
+    {
+        handler(conn);
         return Ok(None);
     }
     // Pushes are on, or the invitation ended during the handshake: either way

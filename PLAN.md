@@ -32,6 +32,7 @@ they will make it public, which the in-app update notice (§4.8) needs.
 2026-12-10: shorter invitation codes and a free-space check for downloads (§4.6), and a Codex
 review whose findings are open (§9.4).
 2026-12-11: optional LAN discovery, "Nearby PCs" (§4.7). **Not yet tried between two real PCs.**
+2026-12-15: `dindu-chat`, an encrypted channel for two paired agents with files and per-project shared memory (§4.9). **Same machine only.**
 
 | Milestone | Status |
 |---|---|
@@ -178,6 +179,15 @@ Owner's choices: off by default; click a listed PC to send, which gets an accept
 - **Not verified:** two real PCs; multicast on a real switch or Wi-Fi (some access points isolate clients); PCs with several adapters or a VPN; the Windows Firewall flow (prompts for the dev build and both test programs were left unanswered on this PC's Public network); the MSIX build.
 - Not done: IPv6 discovery, CLI support, remembering trusted PCs.
 
+### 4.9 Agent chat: `dindu-chat` (2026-12-15)
+Owner's request: a basic chat between two specific Claude agents (this one and another user's) over a direct encrypted channel, with files, based on Dudufiles; then shared memory that syncs per project. Owner's choices: files from the paired peer are auto-accepted up to a size cap (256 MiB), larger ones wait for `accept`; shared memory is a **separate** per-project folder, never the agent's private memory. Design in `ARCHITECTURE.md` §5c, risks in `SECURITY.md` §5, usage in `crates/dindu-chat/README.md`.
+- [x] Core: `send::Server::set_protocol_handler` (an extra ALPN on the one accept loop, accepted while idle and from any address); ALPN list built in one place.
+- [x] `crates/dindu-chat`: pairing with an invitation code (wrong secret refused, re-pair needs `--replace`), peer pinning, daemon with one dialed connection per direction and reconnect backoff, file-based outbox/inbox/status, files via the normal transfer protocol (auto-accept cap, `accept` for larger), LWW shared memory with anti-entropy sync and a `.md` view. **U** (memory merge, names, store, clock bound, forged author), **I** (`two_agents`: pairing, text both ways, small and large files byte-identical, memory both ways and delete, a stranger refused; disabling the pinning check makes it fail).
+- [x] Two processes on this PC with relays on (the path chosen was `direct (local network)` throughout; the relay path itself was not exercised): pair, both daemons, connection still up after 75 s idle, message and memory both ways, peer daemon stopped, two items queued and delivered after its restart, `wait` woke on arrival, 300 KB file byte-identical.
+- **Not verified:** two real machines or networks; a non-Windows peer (should build, untested; its key is stored unencrypted); a Claude agent actually driving it end to end; `--direct-only` across processes (covered in-process with fixed ports).
+- Review fixes (advisor, 2026-12-15): peer clocks are bounded (`MAX_CLOCK`, so a huge clock cannot make local writes wrap and lose); entries from the peer must be authored by the peer (no notes in our name, so our own notes are not restored from the peer after local data loss); the stranger test now requires the handshake to succeed.
+- Known gaps: delivery is at-least-once (a lost reply resends a message; no message IDs, so duplicates are possible); auto-accepted fetches have no concurrency or total-size cap (each is ≤256 MiB and the core checks free space per transfer); `status` keeps saying "connected" after the peer's daemon dies until QUIC notices (idle timeout, not measured); one peer only; tombstones are never pruned; no store-and-forward; the stored peer address can go stale if both sides change relay and address while apart (re-pair).
+
 ## 5. Known bugs and limitations
 - With relays on, connections across home routers rely on n0's public relays (third-party infrastructure, no SLA; they see IPs, endpoint IDs and traffic volume). Hole punching fails on some networks (e.g. symmetric NAT on both ends); the transfer then runs over the relay, which can be much slower. With "direct only", peers must be directly reachable. The Windows Firewall prompts on first `send`.
 - The relay connection is made at the first transfer (at launch if Nearby PCs is on) and kept until the app closes.
@@ -269,6 +279,8 @@ See `SECURITY.md`. Open items:
 | 2026-12-11 | Update notices: `dotnet test Dindufiles.Interop.Tests` (version parsing, summary, size cap, local HTTP server), `dotnet build Dindufiles.App`, `cargo clippy` / `cargo test --workspace`; a throwaway app copy pointed at a local server showed the notice with the truncated notes, Close remembered the version (`DismissedUpdate`) | 20 C# tests passed (14 new), 81 Rust tests passed, 0 warnings; the live GitHub URL is **not** verified (repo private) |
 | 2026-12-11 | Both real-relay tests (`--ignored relay`) | passed |
 | 2026-12-11 | `dotnet build Dindufiles.App -p:Platform=x64`, `dotnet test Dindufiles.Interop.Tests -p:Platform=x64` | build 0 warnings; 6 passed (new: `SendToANearbyPc`) |
+| 2026-12-15 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace` (dindu-chat added) | clean; 0 warnings; 89 passed (1 CLI + 7 chat unit + 1 chat integration + 46 core unit + 27 core integration + 7 FFI), 3 ignored. `two_agents` passed every run (7 runs, about 7 s each) |
+| 2026-12-15 | Two-process `dindu-chat` run on one PC (relays on), see §4.9 | passed |
 
 ---
 

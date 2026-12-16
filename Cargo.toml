@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dindu-core", "crates/dindu-cli", "crates/dindu-ffi"]
+members = ["crates/dindu-core", "crates/dindu-cli", "crates/dindu-ffi", "crates/dindu-chat"]
 
 [workspace.package]
 version = "0.1.4"

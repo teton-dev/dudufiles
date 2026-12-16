@@ -83,6 +83,16 @@ A code like `7-tulip-orbit-canvas` holds about 40 bits. It is used only as a **P
 ### Trusted devices (planned)
 Peers are remembered by Endpoint ID, so later connections are authenticated by TLS alone. Revocation removes the ID. A compromised signaling server can only cause denial of service, not impersonation.
 
+### Agent chat (`dindu-chat`, ARCHITECTURE.md §5c)
+- **Pairing** uses an invitation ticket: TLS proves the inviter's ID to the joiner, the 128-bit secret (constant-time compare) proves the joiner had the code. One success ends the pairing; 5 wrong secrets withdraw the code. Whoever gets the code first becomes the peer, so it must travel over a channel both people trust.
+- **Peer pinning:** after pairing, a chat connection from any other ID is closed before a request is read (tested). The chat ALPN is accepted from any address while the daemon runs, so anyone can complete a QUIC handshake (bounded by the 32 pending-handshake cap) but nothing more.
+- **Peer content is untrusted data.** Messages, file names and contents, and shared memory are written by the other agent. For an agent this is a prompt-injection path, and shared memory is a persistent one. Mitigations: everything is size-capped and validated (names, lengths, authors), the CLI prints a notice that it is data, received files land in the chat folder only and are never opened or run (MOTW applied), and the README tells agents to treat peer requests like text in any document. The receiving agent and its user remain responsible.
+- **Files** from the paired peer up to 256 MiB are saved without asking (owner's choice, 2026-12-15); larger offers wait for `accept`. All transfer protections apply (§8).
+- **Outbound privacy:** anything written to shared memory or sent goes to the other person. Memory is a separate folder per project; the agent's private memory is never synced.
+- **At rest:** the chat folder holds message history, received files, memory and offer tickets in plaintext under the user's profile. Message bodies are never logged. The chat identity key is DPAPI-protected on Windows and stored unencrypted elsewhere (`identity.rs`).
+- Shared memory from the peer is accepted only with the peer's ID as author, so `memory list` cannot be made to show a peer's note as "by me". Clocks are capped at 2^48, so a peer cannot make local writes overflow; it can still win conflicts by sending large clocks and fill a project up to its caps. It is trusted to that extent; unpair with `pair --replace`.
+- Auto-accepted downloads are capped per offer (256 MiB) but not in number; the core's free-space check applies to each transfer.
+
 ## 6. Relay security (planned, M5)
 - iroh relays forward already-encrypted QUIC packets. The relay sees source and destination Endpoint IDs, IP addresses, timing and volume, but **never plaintext or keys**.
 - Relays are **on by default** (the owner's choice, 2026-11-25) so transfers work across home routers. A "direct only" switch (app) / `--direct-only` (CLI) turns them off completely. The current path (relayed or direct) is shown for every transfer. There is not yet a mode that uses the relay only for setup and refuses relayed file data (planned).

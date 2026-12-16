@@ -615,6 +615,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dindu-chat"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dindu-core",
+ "iroh",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dindu-core"
 version = "0.1.4"
 dependencies = [
